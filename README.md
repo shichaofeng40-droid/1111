@@ -1,16 +1,15 @@
-# Crypto Mean Reversion Strategy
+# 加密货币均值回归策略
 
-Research project for a crypto quantitative strategy that uses mean reversion as the primary signal and trend momentum as a secondary filter.
+这是一个加密货币量化策略研究项目：以均值回归作为主信号，以趋势动能作为辅助过滤器。
 
-The first version targets Binance USDT perpetual futures, uses a rolling top-10 liquid crypto universe, and prioritizes simple, explainable rules over heavy optimization.
+第一版面向 Binance USDT 永续合约，使用滚动筛选的前 10 个高流动性加密货币标的，并优先采用简单、可解释的规则，而不是重度优化模型。
 
-## Current Status
+## 当前状态
 
-- Strategy design drafted.
-- No live trading code yet.
-- Backtest-first implementation planned.
+- 策略设计已完成初稿。
+- 暂无实盘交易代码。
+- 后续将先实现回测，再考虑实盘。
 
-## Design
+## 策略设计
 
-- [Mean reversion with momentum filter design](docs/superpowers/specs/2026-07-17-crypto-mean-reversion-momentum-design.md)
-
+- [均值回归 + 趋势动能过滤策略设计](docs/superpowers/specs/2026-07-17-crypto-mean-reversion-momentum-design.md)

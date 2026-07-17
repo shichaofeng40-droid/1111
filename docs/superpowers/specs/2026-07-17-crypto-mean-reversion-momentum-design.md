@@ -1,29 +1,29 @@
-# Crypto Mean Reversion With Momentum Filter Design
+# 加密货币均值回归 + 趋势动能过滤策略设计
 
-Date: 2026-07-17
-Status: Draft for user review
+日期：2026-07-17
+状态：待用户审阅的设计初稿
 
-## Goal
+## 目标
 
-Build a simple, maintainable crypto quantitative strategy that uses mean reversion as the primary alpha source and trend momentum as a secondary filter. The first implementation targets Binance USDT perpetual futures, uses the 10 most liquid crypto symbols rather than only BTC and ETH, and is designed to reduce overfitting risk.
+构建一个简单、可维护的加密货币量化策略：以均值回归作为主要 alpha 来源，以趋势动能作为辅助过滤器。第一版面向 Binance USDT 永续合约，交易 10 个高流动性加密货币标的，而不是只做 BTC 和 ETH，并且从设计上降低过拟合风险。
 
-The strategy is research/backtest-first. It must not place live orders in the first version.
+第一版只做研究和回测，不接入实盘下单。
 
-## Core Requirements
+## 核心要求
 
-- Use mean reversion as the main signal.
-- Use trend momentum only as a filter or position scaler, not as the primary entry signal.
-- Trade a liquid multi-asset universe, initially 10 USDT perpetual crypto symbols.
-- Keep the program simple and modular. Avoid large tangled files, excessive abstractions, and per-symbol parameter tuning.
-- Use realistic costs: maker/taker fees, slippage assumptions, funding payments, and turnover reporting.
-- Prefer explainable rules over machine learning, deep learning, or heavy optimization.
-- Avoid overfitting by using shared parameters, rolling out-of-sample evaluation, and parameter stability checks.
+- 均值回归是主信号。
+- 趋势动能只作为过滤器或仓位缩放器，不作为主要开仓信号。
+- 交易一个高流动性多资产币池，初始为 10 个 USDT 永续加密货币标的。
+- 程序保持简单、模块化，避免大而乱的文件、过度抽象、按币种单独调参。
+- 使用真实成本假设：maker/taker 手续费、滑点、资金费率、换手率统计。
+- 优先使用可解释规则，不使用机器学习、深度学习或重度优化作为第一版。
+- 通过统一参数、滚动样本外验证、参数稳定性检查来降低过拟合风险。
 
-## Initial Universe
+## 初始币池
 
-The initial universe is based on Binance USDT perpetual 24h quote volume observed on 2026-07-17. Non-crypto contracts, stock/index-like contracts, stablecoin pairs, and duplicate USDC quote pairs are excluded.
+初始币池基于 2026-07-17 观察到的 Binance USDT 永续 24h 成交额。筛选时排除了非加密合约、股票/指数类合约、稳定币交易对，以及重复的 USDC 报价交易对。
 
-Initial symbols:
+初始标的：
 
 1. BTCUSDT
 2. ETHUSDT
@@ -36,226 +36,226 @@ Initial symbols:
 9. 1000PEPEUSDT
 10. SUIUSDT
 
-Production universe selection should use rolling liquidity rather than a single day:
+生产环境中的币池筛选不应该依赖单日成交额，而应该使用滚动流动性：
 
-- Eligible quote asset: USDT perpetual futures.
-- Minimum rolling 30-day median quote volume.
-- Minimum rolling 30-day median trade count.
-- Exclude stablecoins, tokenized stocks, indices, and symbols with frequent trading interruptions.
-- Rebalance the universe weekly.
-- Keep the top 10 by liquidity after filters.
+- 仅选择 USDT 永续合约。
+- 设置滚动 30 日成交额中位数下限。
+- 设置滚动 30 日成交笔数中位数下限。
+- 排除稳定币、代币化股票、指数类合约，以及频繁交易中断的标的。
+- 每周更新一次币池。
+- 过滤后保留流动性排名前 10 的标的。
 
-## Strategy Overview
+## 策略概览
 
-The strategy is a market-neutral cross-sectional mean reversion system with a trend filter.
+这是一个带趋势过滤器的市场中性横截面均值回归系统。
 
-At each rebalance time:
+每次调仓时：
 
-1. Pull recent OHLCV and funding data for the universe.
-2. Estimate each symbol's short-term return relative to the universe return.
-3. Convert relative deviation into a z-score.
-4. Long the most negatively deviated symbols and short the most positively deviated symbols.
-5. Apply trend momentum filter:
-   - If a symbol is in a strong upward trend, reduce new shorts; block them only in an extreme uptrend.
-   - If a symbol is in a strong downward trend, reduce new longs; block them only in an extreme downtrend.
-   - If BTC and ETH both show extreme same-direction trend, reduce gross exposure.
-6. Normalize positions to stay approximately dollar-neutral.
-7. Apply risk caps and turnover limits.
+1. 拉取币池内标的的近期 OHLCV 和资金费率数据。
+2. 估计每个标的相对整个币池的短期收益偏离。
+3. 将相对偏离转换为 z-score。
+4. 做多负向偏离最大的标的，做空正向偏离最大的标的。
+5. 应用趋势动能过滤器：
+   - 如果某个标的处于强上涨趋势，降低新开空仓；只有在极端上涨趋势中才完全禁止新开空仓。
+   - 如果某个标的处于强下跌趋势，降低新开多仓；只有在极端下跌趋势中才完全禁止新开多仓。
+   - 如果 BTC 和 ETH 同时出现同方向极端趋势，降低整体总敞口。
+6. 将仓位归一化，使组合尽量保持美元中性。
+7. 应用风险上限和换手率限制。
 
-## Data
+## 数据
 
-Primary data:
+主要数据：
 
-- 1h futures klines: open, high, low, close, volume, quote volume, trade count.
-- Funding rate history.
-- Optional later: open interest and taker buy/sell volume.
+- 1h 合约 K 线：开盘价、最高价、最低价、收盘价、成交量、成交额、成交笔数。
+- 资金费率历史。
+- 后续可选：持仓量、主动买入/卖出成交量。
 
-First version timeframe:
+第一版时间尺度：
 
-- Signal bar: 1h.
-- Rebalance frequency: every 1h.
-- Historical backtest minimum: 18 months if available.
-- Preferred validation: multiple market regimes, including strong trend, crash, rebound, and sideways periods.
+- 信号周期：1h。
+- 调仓频率：每 1h 一次。
+- 历史回测长度：如果数据可得，至少 18 个月。
+- 验证应覆盖多个市场状态，包括强趋势、暴跌、反弹和震荡。
 
-## Mean Reversion Signal
+## 均值回归信号
 
-Use a simple cross-sectional residual return approach.
+使用简单的横截面残差收益方法。
 
-For each symbol:
+对每个标的：
 
-1. Compute log return over a lookback window.
-2. Compute universe median log return over the same window.
-3. Residual return = symbol return - market return.
-4. Standardize residual return by the symbol's rolling residual volatility.
-5. Enter mean reversion positions:
-   - Long symbols with residual z-score below negative threshold.
-   - Short symbols with residual z-score above positive threshold.
+1. 计算回看窗口内的对数收益。
+2. 计算同一窗口内币池的中位数对数收益。
+3. 残差收益 = 标的收益 - 市场收益。
+4. 用该标的滚动残差波动率对残差收益做标准化。
+5. 建立均值回归仓位：
+   - 做多残差 z-score 低于负阈值的标的。
+   - 做空残差 z-score 高于正阈值的标的。
 
-Default parameter candidates:
+默认候选参数：
 
-- Residual lookback: 24 hours.
-- Volatility lookback: 72 hours.
-- Entry threshold: absolute z-score >= 1.5.
-- Exit threshold: absolute z-score <= 0.3.
-- Max holding age: 48 hours.
+- 残差回看窗口：24 小时。
+- 波动率回看窗口：72 小时。
+- 入场阈值：z-score 绝对值 >= 1.5。
+- 出场阈值：z-score 绝对值 <= 0.3。
+- 最大持仓时间：48 小时。
 
-These are candidates, not curve-fit targets. The same parameters must apply to all symbols.
+这些是候选参数，不是为了回测曲线拟合出来的目标参数。所有标的必须共用同一组参数。
 
-## Trend Momentum Filter
+## 趋势动能过滤器
 
-Trend is a secondary filter. It should reduce bad mean reversion entries during persistent moves.
+趋势是辅助过滤器。它的作用是在价格持续单边运动时，减少糟糕的均值回归入场。
 
-Simple trend definition:
+简单趋势定义：
 
-- Fast moving average: 24h.
-- Slow moving average: 96h.
-- Realized volatility filter: 72h.
+- 快速均线：24h。
+- 慢速均线：96h。
+- 实现波动率过滤器：72h。
 
-Trend strength definition:
+趋势强度定义：
 
-- Strong uptrend: price is above the slow average and fast average is above the slow average.
-- Strong downtrend: price is below the slow average and fast average is below the slow average.
-- Extreme trend: strong trend plus absolute 24h return greater than 1.5 times 72h realized volatility.
+- 强上涨趋势：价格高于慢速均线，且快速均线高于慢速均线。
+- 强下跌趋势：价格低于慢速均线，且快速均线低于慢速均线。
+- 极端趋势：满足强趋势条件，同时 24h 绝对收益大于 1.5 倍 72h 实现波动率。
 
-Filter behavior:
+过滤器行为：
 
-- Strong uptrend:
-  - Reduce new short size by 50%.
-  - Block new shorts if the uptrend is extreme.
-- Strong downtrend:
-  - Reduce new long size by 50%.
-  - Block new longs if the downtrend is extreme.
-- Market-wide trend stress:
-  - If BTC and ETH both have an extreme trend in the same direction, reduce max gross exposure from 150% to 75%.
+- 强上涨趋势：
+  - 新开空仓规模降低 50%。
+  - 如果上涨趋势极端，则禁止新开空仓。
+- 强下跌趋势：
+  - 新开多仓规模降低 50%。
+  - 如果下跌趋势极端，则禁止新开多仓。
+- 全市场趋势压力：
+  - 如果 BTC 和 ETH 同时出现同方向极端趋势，则将最大总敞口从 150% 降到 75%。
 
-The filter should be intentionally coarse. It should not become a second optimized alpha model.
+这个过滤器应该刻意保持粗粒度，不能变成第二套被过度优化的 alpha 模型。
 
-## Portfolio Construction
+## 组合构建
 
-Position sizing:
+仓位 sizing：
 
-- Rank eligible long candidates by most negative residual z-score.
-- Rank eligible short candidates by most positive residual z-score.
-- Select up to 3 longs and 3 shorts per rebalance.
-- Equal risk weight positions using inverse volatility sizing.
-- Normalize long notional and short notional to be close to equal.
+- 按残差 z-score 从低到高排序，选择可做多候选。
+- 按残差 z-score 从高到低排序，选择可做空候选。
+- 每次调仓最多选择 3 个多头和 3 个空头。
+- 使用反波动率 sizing，使各仓位风险权重大致相等。
+- 将多头名义金额和空头名义金额归一化到接近相等。
 
-Risk limits:
+风险限制：
 
-- Max single-symbol notional: 15% of equity.
-- Max gross exposure: 150% of equity in research, configurable.
-- Max net exposure: 10% of equity.
-- Max daily turnover: configurable warning threshold.
-- Force flatten if data is stale or symbol is removed from universe.
+- 单一标的最大名义仓位：权益的 15%。
+- 最大总敞口：研究阶段默认为权益的 150%，可配置。
+- 最大净敞口：权益的 10%。
+- 最大日换手率：设置为可配置的预警阈值。
+- 如果数据过期，或标的被移出币池，则强制平仓。
 
-Funding:
+资金费率：
 
-- Funding paid/received must be included in PnL.
-- New entries should be penalized if expected funding is strongly against the trade.
-- Do not over-optimize funding rules in v1.
+- 支付或收到的资金费率必须计入 PnL。
+- 如果预期资金费率明显不利于交易方向，应对新开仓进行惩罚。
+- 第一版不要过度优化资金费率规则。
 
-## Backtest Assumptions
+## 回测假设
 
-Costs:
+成本：
 
-- Conservative taker fee default: 5 bps per side unless exchange-specific fee is configured.
-- Slippage default: 2 bps per side for top symbols; stress test 5-10 bps.
-- Funding applied at funding timestamps.
+- 保守 taker 手续费默认值：每边 5 bps，除非配置了具体交易所费率。
+- 滑点默认值：头部标的每边 2 bps；压力测试使用 5-10 bps。
+- 资金费率在对应资金费率时间戳计入。
 
-Execution:
+执行：
 
-- Signal calculated on closed candles only.
-- Orders execute on the next bar open.
-- No same-bar lookahead.
-- No partial-fill model in v1; partial fills can be added later if moving toward live trading.
+- 只使用已经收盘的 K 线计算信号。
+- 订单按下一根 K 线开盘价成交。
+- 禁止同一根 K 线内偷看未来。
+- 第一版不建模部分成交；如果后续走向实盘，可以再加入部分成交模型。
 
-Metrics:
+指标：
 
-- Annualized return.
-- Annualized volatility.
-- Sharpe ratio.
-- Sortino ratio.
-- Max drawdown.
-- Calmar ratio.
-- Turnover.
-- Average holding time.
-- Win rate.
-- Profit per trade after costs.
-- Long/short contribution.
-- Per-symbol contribution.
-- Exposure to BTC and ETH returns.
+- 年化收益。
+- 年化波动率。
+- 夏普比率。
+- Sortino 比率。
+- 最大回撤。
+- Calmar 比率。
+- 换手率。
+- 平均持仓时间。
+- 胜率。
+- 扣除成本后的单笔交易收益。
+- 多头/空头收益贡献。
+- 分标的收益贡献。
+- 对 BTC 和 ETH 收益的暴露。
 
-## Overfitting Controls
+## 过拟合控制
 
-Hard rules:
+硬性规则：
 
-- No per-symbol parameter tuning.
-- No optimizing on final test period.
-- No adding indicators only because they improve one backtest.
-- No using future universe membership in historical backtests.
-- No reporting pre-cost results as strategy performance.
+- 不允许按标的单独调参。
+- 不允许在最终测试集上优化参数。
+- 不允许仅因为某个指标改善了一次回测就加入策略。
+- 历史回测时不允许使用未来才知道的币池成员。
+- 不允许把扣除成本前的结果作为策略表现汇报。
 
-Validation:
+验证：
 
-- Split history into train, validation, and test periods.
-- Use walk-forward validation with fixed parameter grids.
-- Require parameter stability across nearby values.
-- Compare against simple baselines:
-  - Equal-weight buy-and-hold.
-  - BTC/ETH hold.
-  - Randomized long/short with same turnover.
-  - Mean reversion without trend filter.
-  - Trend filter without mean reversion.
+- 将历史数据拆分为训练集、验证集和测试集。
+- 使用固定参数网格做 walk-forward 验证。
+- 要求相邻参数值下表现保持稳定。
+- 与简单基准比较：
+  - 等权买入并持有。
+  - BTC/ETH 持有。
+  - 相同换手率的随机多空组合。
+  - 不带趋势过滤器的均值回归策略。
+  - 不带均值回归信号的趋势过滤器策略。
 
-Acceptance criteria for research continuation:
+继续研究的验收标准：
 
-- Out-of-sample Sharpe near or above 1.2 after realistic costs.
-- Drawdown and turnover remain tolerable under higher slippage stress.
-- PnL is not dominated by a single symbol or short period.
-- Mean reversion signal contributes more than trend filter.
-- Strategy remains roughly market-neutral.
+- 扣除真实成本后，样本外夏普接近或高于 1.2。
+- 在更高滑点压力测试下，回撤和换手率仍然可接受。
+- PnL 不应由单一标的或单一短时间段主导。
+- 均值回归信号的贡献应高于趋势过滤器。
+- 策略整体保持大致市场中性。
 
-## Program Structure
+## 程序结构
 
-Keep the project small and readable.
+项目应保持小而清晰。
 
-Suggested modules:
+建议模块：
 
-- `config`: strategy parameters and universe settings.
-- `data`: data fetching, caching, and validation.
-- `universe`: rolling liquidity selection.
-- `signals`: mean reversion signal and trend filter.
-- `portfolio`: position sizing and risk limits.
-- `backtest`: event loop, costs, funding, and PnL.
-- `reports`: metrics, charts, and CSV outputs.
+- `config`：策略参数和币池设置。
+- `data`：数据拉取、缓存和校验。
+- `universe`：滚动流动性筛选。
+- `signals`：均值回归信号和趋势过滤器。
+- `portfolio`：仓位 sizing 和风险限制。
+- `backtest`：事件循环、成本、资金费率和 PnL。
+- `reports`：指标、图表和 CSV 输出。
 
-Code quality rules:
+代码质量规则：
 
-- Functions should do one clear thing.
-- Keep configuration separate from logic.
-- Use typed data structures where helpful.
-- Avoid global mutable state.
-- Avoid notebooks as the source of truth.
-- Add focused tests for signal math, no-lookahead behavior, sizing, costs, and funding.
+- 每个函数只做一件清晰的事情。
+- 配置与逻辑分离。
+- 在有帮助的地方使用类型化数据结构。
+- 避免全局可变状态。
+- 不把 notebook 当作项目的唯一事实来源。
+- 为信号计算、禁止未来函数、仓位 sizing、成本和资金费率添加聚焦测试。
 
-## Non-Goals For Version 1
+## 第一版不做的事情
 
-- Live trading.
-- Machine learning or deep learning.
-- Reinforcement learning.
-- Complex cointegration optimization.
-- Per-symbol custom parameters.
-- Tick-level order book market making.
-- Cross-exchange execution.
-- Options strategies.
+- 实盘交易。
+- 机器学习或深度学习。
+- 强化学习。
+- 复杂协整优化。
+- 按标的单独配置参数。
+- tick 级订单簿做市。
+- 跨交易所执行。
+- 期权策略。
 
-## Implementation Defaults
+## 实现默认选择
 
-These defaults keep the first implementation simple and prevent design drift:
+以下默认选择用于保持第一版简单，并防止设计在实现时漂移：
 
-- Use a small Python package layout rather than one large script.
-- Use Binance public futures API directly in v1, wrapped behind a small data client so CCXT can be added later.
-- Cache historical data locally as Parquet if dependencies are available, otherwise CSV.
-- Use Binance public API for recent data and Binance's public historical data archive when longer history is needed.
-- Start with conservative taker execution assumptions even if a later live version may use maker orders.
-- Produce CLI summary tables and CSV outputs first. HTML charts are optional after the core backtest is trusted.
+- 使用小型 Python 包结构，而不是一个巨大脚本。
+- 第一版直接使用 Binance 公共合约 API，并包一层小型数据客户端，方便未来接入 CCXT。
+- 如果依赖可用，本地历史数据缓存为 Parquet；否则缓存为 CSV。
+- 近期数据使用 Binance 公共 API；需要更长历史时使用 Binance 公共历史数据归档。
+- 即使未来实盘可能使用 maker 挂单，第一版也先采用保守 taker 成交假设。
+- 先输出命令行汇总表和 CSV。HTML 图表等核心回测可信后再加。
