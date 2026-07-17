@@ -1,0 +1,26 @@
+AGENTS.md
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local data and reports
+data/
+cache/
+reports/
+*.parquet
+*.csv
+
+# Environment
+.env
+.env.*
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/
