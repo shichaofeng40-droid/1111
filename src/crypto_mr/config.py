@@ -5,6 +5,19 @@ import yaml
 from pydantic import BaseModel, ConfigDict, model_validator
 
 
+FIXED_CORE = (
+    "BTCUSDT",
+    "ETHUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "LINKUSDT",
+    "SUIUSDT",
+    "LTCUSDT",
+)
+FIXED_CONDITIONAL = ("SOLUSDT", "BNBUSDT")
+FIXED_EXPERIMENTAL = ("1000PEPEUSDT",)
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -25,6 +38,20 @@ class UniverseConfig(StrictModel):
     min_market_correlation: float = 0.75
     max_vr24: float = 1.0
     min_reverting_window_share: float = 0.60
+
+    @model_validator(mode="after")
+    def validate_confirmed_boundaries(self) -> "UniverseConfig":
+        if self.core != FIXED_CORE:
+            raise ValueError("core universe is fixed")
+        if self.conditional != FIXED_CONDITIONAL:
+            raise ValueError("conditional universe is fixed")
+        if self.experimental != FIXED_EXPERIMENTAL:
+            raise ValueError("experimental universe is fixed")
+        if self.max_active != 7:
+            raise ValueError("max_active is fixed at 7")
+        if self.min_active != 6:
+            raise ValueError("min_active is fixed at 6")
+        return self
 
 
 class SignalConfig(StrictModel):

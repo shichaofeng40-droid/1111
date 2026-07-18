@@ -1,8 +1,15 @@
 from pathlib import Path
 
 import pytest
+import yaml
 
 from crypto_mr.config import load_config
+
+
+def _write_research_variant(path: Path, field: str, value: object) -> None:
+    raw = yaml.safe_load(Path("configs/research.yaml").read_text(encoding="utf-8"))
+    raw["universe"][field] = value
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
 
 
 def test_research_config_freezes_confirmed_boundaries() -> None:
@@ -30,3 +37,48 @@ def test_rejects_per_symbol_parameters(tmp_path: Path) -> None:
     path.write_text("per_symbol:\n  BTCUSDT:\n    entry_z: 2.0\n", encoding="utf-8")
     with pytest.raises(ValueError, match="per_symbol"):
         load_config(path)
+
+
+def test_rejects_non_fixed_core(tmp_path: Path) -> None:
+    path = tmp_path / "bad-core.yaml"
+    _write_research_variant(
+        path,
+        "core",
+        ["BTCUSDT", "ETHUSDT", "XRPUSDT", "DOGEUSDT", "LINKUSDT", "SUIUSDT", "ADAUSDT"],
+    )
+    with pytest.raises(ValueError, match="core"):
+        load_config(path)
+
+
+def test_rejects_non_fixed_conditional(tmp_path: Path) -> None:
+    path = tmp_path / "bad-conditional.yaml"
+    _write_research_variant(path, "conditional", ["SOLUSDT", "ADAUSDT"])
+    with pytest.raises(ValueError, match="conditional"):
+        load_config(path)
+
+
+def test_rejects_non_fixed_experimental(tmp_path: Path) -> None:
+    path = tmp_path / "bad-experimental.yaml"
+    _write_research_variant(path, "experimental", ["BONKUSDT"])
+    with pytest.raises(ValueError, match="experimental"):
+        load_config(path)
+
+
+def test_rejects_non_fixed_max_active(tmp_path: Path) -> None:
+    path = tmp_path / "bad-max-active.yaml"
+    _write_research_variant(path, "max_active", 8)
+    with pytest.raises(ValueError, match="max_active"):
+        load_config(path)
+
+
+def test_rejects_non_fixed_min_active(tmp_path: Path) -> None:
+    path = tmp_path / "bad-min-active.yaml"
+    _write_research_variant(path, "min_active", 5)
+    with pytest.raises(ValueError, match="min_active"):
+        load_config(path)
+
+
+def test_allows_explicit_experimental_enablement(tmp_path: Path) -> None:
+    path = tmp_path / "research.yaml"
+    _write_research_variant(path, "experimental_enabled", True)
+    assert load_config(path).universe.experimental_enabled is True
