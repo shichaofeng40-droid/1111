@@ -10,18 +10,16 @@ from crypto_mr.backtest_universe import (
     is_weekly_rebuild,
     rebuild_universe,
     universe_row,
+    validate_initial_snapshot,
 )
 from crypto_mr.config import AppConfig
 from crypto_mr.decision import (
-    EVENT_AUDIT_COLUMNS,
-    MODEL_ACTION_COLUMNS,
     DecisionOutcome,
-    ModelService,
     PrecomputedSignals,
     precompute_signals,
-    prepare_event_schedule,
     target_at_close,
 )
+from crypto_mr.event_schedule import EVENT_AUDIT_COLUMNS, prepare_event_schedule
 from crypto_mr.execution import (
     FUNDING_COLUMNS,
     REJECTED_ORDER_COLUMNS,
@@ -32,6 +30,11 @@ from crypto_mr.execution import (
     position_sides,
     process_account_bar,
     trade_rows,
+)
+from crypto_mr.model_audit import (
+    MODEL_ACTION_COLUMNS,
+    MODEL_AUDIT_COLUMNS,
+    ModelService,
 )
 from crypto_mr.portfolio import (
     apply_event_actions,
@@ -57,7 +60,7 @@ def run_backtest(
     cfg: AppConfig,
     initial_equity: float = 10_000.0,
     *,
-    events: Mapping[object, list[dict[str, object]]] | list[dict[str, object]] | None = None,
+    events: Mapping[object, object] | list[dict[str, object]] | None = None,
     model_service: ModelService | None = None,
     universe_snapshot: UniverseSnapshot | None = None,
 ) -> BacktestResult:
@@ -70,7 +73,11 @@ def run_backtest(
     cash = float(initial_equity)
     quantities = zero.copy()
     pending_target: pd.Series | None = None
-    snapshot = universe_snapshot or empty_snapshot(index[0])
+    snapshot = (
+        validate_initial_snapshot(universe_snapshot, index[0])
+        if universe_snapshot is not None
+        else empty_snapshot(index[0])
+    )
     holding_hours = zero.copy()
     previous_sides = {str(symbol): "flat" for symbol in symbols}
     precomputed = _precompute_signals(frames["close"], frames["funding_rate"], cfg)
@@ -87,6 +94,7 @@ def run_backtest(
     universe_ledger: list[dict[str, object]] = []
     rejected_orders: list[dict[str, object]] = []
     model_actions: list[dict[str, object]] = []
+    model_audit: list[dict[str, object]] = []
     event_audit: list[dict[str, object]] = []
     account_events: list[dict[str, object]] = []
 
@@ -179,7 +187,7 @@ def run_backtest(
         )
         previous_sides = current_sides
 
-        rebuilt = universe_snapshot is None and is_weekly_rebuild(timestamp)
+        rebuilt = is_weekly_rebuild(timestamp) and (universe_snapshot is None or offset > 0)
         if rebuilt:
             snapshot = _rebuild_universe(
                 timestamp,
@@ -235,6 +243,7 @@ def run_backtest(
             )
             pending_target = decision.target_weights
             model_actions.extend(decision.model_actions)
+            model_audit.extend(decision.model_audit)
         else:
             pending_target = zero.copy()
 
@@ -251,6 +260,7 @@ def run_backtest(
         target_weights=pd.DataFrame(target_rows, index=index, columns=symbols, dtype=float),
         rejected_orders=pd.DataFrame(rejected_orders, columns=REJECTED_ORDER_COLUMNS),
         model_actions=pd.DataFrame(model_actions, columns=MODEL_ACTION_COLUMNS),
+        model_audit=pd.DataFrame(model_audit, columns=MODEL_AUDIT_COLUMNS),
         event_audit=pd.DataFrame(event_audit, columns=EVENT_AUDIT_COLUMNS),
         account_events=pd.DataFrame(account_events, columns=ACCOUNT_EVENT_COLUMNS),
         status=status,

@@ -71,6 +71,7 @@ MAJOR_EVENT_KEYWORDS = (
     "黑客",
 )
 OPENAI_RESEARCH_MODEL = "gpt-5.6-luna"
+PROMPT_VERSION = "risk-actions-v1"
 
 
 class ModelProvider(Protocol):
@@ -90,12 +91,16 @@ class OpenAICompatibleProvider:
         timeout_seconds: float,
         *,
         client: httpx.Client | None = None,
+        provider_name: str = "openai-compatible",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key_env = api_key_env
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.client = client
+        self.provider_name = provider_name
+        self.model_name = model
+        self.prompt_version = PROMPT_VERSION
 
     def analyze(
         self,
@@ -232,9 +237,7 @@ def _public_url(value: object) -> str:
         raise ValueError("url must use HTTP or HTTPS")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("url must not include userinfo")
-    if _has_sensitive_url_component(parsed.query) or _has_sensitive_url_component(
-        parsed.fragment
-    ):
+    if _has_sensitive_url_component(parsed.query) or _has_sensitive_url_component(parsed.fragment):
         raise ValueError("url must not include credentials")
     return url
 
@@ -242,9 +245,7 @@ def _public_url(value: object) -> str:
 def _has_sensitive_url_component(component: str) -> bool:
     for pair in component.split("&"):
         name, separator, value = pair.partition("=")
-        if _contains_sensitive_term(name) or (
-            bool(separator) and _contains_sensitive_term(value)
-        ):
+        if _contains_sensitive_term(name) or (bool(separator) and _contains_sensitive_term(value)):
             return True
     return False
 
@@ -262,6 +263,14 @@ class DeepSeekReviewProvider:
     ) -> None:
         self.flash = flash
         self.reviewer = reviewer
+        self.provider_name = "deepseek"
+        self.model_name = "|".join(
+            (
+                str(getattr(flash, "model_name", "unknown-model")),
+                str(getattr(reviewer, "model_name", "unknown-model")),
+            )
+        )
+        self.prompt_version = PROMPT_VERSION
 
     def analyze(
         self,
@@ -320,6 +329,7 @@ def create_providers(
         model=config.local_model,
         timeout_seconds=config.timeout_seconds,
         client=client,
+        provider_name="local",
     )
     if config.mode == "local":
         return [local]
@@ -336,6 +346,7 @@ def create_providers(
                 model=OPENAI_RESEARCH_MODEL,
                 timeout_seconds=config.timeout_seconds,
                 client=client,
+                provider_name="openai",
             ),
             local,
         ]
@@ -346,6 +357,7 @@ def create_providers(
         model=config.deepseek_fast_model,
         timeout_seconds=config.timeout_seconds,
         client=client,
+        provider_name="deepseek",
     )
     reviewer = OpenAICompatibleProvider(
         base_url=config.deepseek_base_url,
@@ -353,6 +365,7 @@ def create_providers(
         model=config.deepseek_review_model,
         timeout_seconds=config.timeout_seconds,
         client=client,
+        provider_name="deepseek",
     )
     return [
         DeepSeekReviewProvider(flash, reviewer),
@@ -371,4 +384,5 @@ def _qwen_provider(
         model=config.qwen_model,
         timeout_seconds=config.timeout_seconds,
         client=client,
+        provider_name="qwen",
     )

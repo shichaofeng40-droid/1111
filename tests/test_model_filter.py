@@ -86,6 +86,23 @@ def test_disabled_or_empty_batch_never_calls_provider(
     assert provider.calls == 0
 
 
+def test_model_service_exposes_deterministic_audit_metadata() -> None:
+    provider = OpenAICompatibleProvider(
+        base_url="http://127.0.0.1:8080/v1",
+        api_key_env=None,
+        model="local-test-model",
+        timeout_seconds=1.0,
+        provider_name="local",
+    )
+    service = ModelRiskService(ModelConfig(mode="local"), [provider])
+
+    assert service.audit_metadata() == {
+        "provider": "local",
+        "model": "local-test-model",
+        "prompt_version": "risk-actions-v1",
+    }
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -268,10 +285,7 @@ def test_openai_compatible_provider_sends_only_public_event_fields(
     assert payload["model"] == "flash-model"
     assert payload["response_format"]["type"] == "json_schema"
     assert payload["response_format"]["json_schema"]["strict"] is True
-    assert (
-        payload["response_format"]["json_schema"]["schema"]["additionalProperties"]
-        is False
-    )
+    assert payload["response_format"]["json_schema"]["schema"]["additionalProperties"] is False
     model_input = json.loads(payload["messages"][1]["content"])
     assert model_input == {
         "events": [
@@ -417,9 +431,7 @@ def test_http_response_with_invalid_schema_is_rejected(
         model="flash-model",
         timeout_seconds=3.0,
         client=httpx.Client(
-            transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, json=response)
-            )
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response))
         ),
     )
 
@@ -731,9 +743,7 @@ def test_expired_memory_actions_are_evicted_and_analyzed_again() -> None:
     assert service.evaluate(events, {"BTCUSDT": "long"}, AS_OF) == [
         RiskAction.model_validate(action_payload(valid_until="2026-07-18T00:00:00Z"))
     ]
-    provider.response = [
-        action_payload(action="block_new", valid_until="2026-07-20T00:00:00Z")
-    ]
+    provider.response = [action_payload(action="block_new", valid_until="2026-07-20T00:00:00Z")]
 
     result = service.evaluate(
         events,

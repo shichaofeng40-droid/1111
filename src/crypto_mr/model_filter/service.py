@@ -5,7 +5,11 @@ from datetime import datetime
 from pathlib import Path
 
 from crypto_mr.config import ModelConfig
-from crypto_mr.model_filter.providers import ModelProvider, public_events
+from crypto_mr.model_filter.providers import (
+    PROMPT_VERSION,
+    ModelProvider,
+    public_events,
+)
 from crypto_mr.model_filter.schema import RiskAction
 
 
@@ -30,6 +34,21 @@ class ModelRiskService:
         self.providers = providers
         self.cache_path = cache_path
         self._batch_results: dict[str, _MemoryCacheEntry] = {}
+
+    def audit_metadata(self) -> dict[str, str]:
+        providers = [
+            _safe_metadata(getattr(provider, "provider_name", None), "unknown-provider")
+            for provider in self.providers
+        ]
+        models = [
+            _safe_metadata(getattr(provider, "model_name", None), "unknown-model")
+            for provider in self.providers
+        ]
+        return {
+            "provider": ">".join(providers) if providers else "unknown-provider",
+            "model": ">".join(models) if models else "unknown-model",
+            "prompt_version": PROMPT_VERSION,
+        }
 
     def evaluate(
         self,
@@ -119,9 +138,7 @@ class ModelRiskService:
                 )
                 if expires_at <= as_of or not isinstance(record["actions"], list):
                     return None
-                actions = [
-                    RiskAction.model_validate(item) for item in record["actions"]
-                ]
+                actions = [RiskAction.model_validate(item) for item in record["actions"]]
                 active = self._unexpired(actions, as_of)
                 return active or None
             except (KeyError, TypeError, ValueError):
@@ -207,3 +224,7 @@ def event_batch_hash(events: list[dict[str, object]]) -> str:
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _safe_metadata(value: object, fallback: str) -> str:
+    return value if isinstance(value, str) and value else fallback

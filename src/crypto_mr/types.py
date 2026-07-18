@@ -44,6 +44,7 @@ class BacktestResult:
     target_weights: pd.DataFrame
     rejected_orders: pd.DataFrame
     model_actions: pd.DataFrame
+    model_audit: pd.DataFrame
     event_audit: pd.DataFrame
     account_events: pd.DataFrame
     status: str

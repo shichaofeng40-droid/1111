@@ -1,12 +1,11 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, Protocol
 
 import numpy as np
 import pandas as pd
 
 from crypto_mr.config import AppConfig
+from crypto_mr.model_audit import ModelService, model_actions
 from crypto_mr.portfolio import (
     apply_event_actions,
     build_target_weights,
@@ -17,26 +16,6 @@ from crypto_mr.types import UniverseSnapshot
 
 
 TRADING_HOURS_PER_YEAR = 24 * 365
-MODEL_ACTION_COLUMNS = (
-    "timestamp",
-    "symbol",
-    "action",
-    "event_type",
-    "severity",
-    "confidence",
-    "valid_until",
-    "reason",
-)
-EVENT_AUDIT_COLUMNS = ("timestamp", "published_at", "status", "reason")
-
-
-class ModelService(Protocol):
-    def evaluate(
-        self,
-        events: list[dict[str, object]],
-        candidates: dict[str, str],
-        as_of: datetime,
-    ) -> Sequence[Any]: ...
 
 
 @dataclass(frozen=True)
@@ -53,12 +32,7 @@ class PrecomputedSignals:
 class DecisionOutcome:
     target_weights: pd.Series
     model_actions: tuple[dict[str, object], ...]
-
-
-@dataclass(frozen=True)
-class EventSchedule:
-    batches: dict[pd.Timestamp, tuple[dict[str, object], ...]]
-    audit: dict[pd.Timestamp, tuple[dict[str, object], ...]]
+    model_audit: tuple[dict[str, object], ...]
 
 
 def precompute_signals(
@@ -185,12 +159,19 @@ def target_at_close(
     else:
         targets *= min(max(stress, 0.0), 1.0)
 
-    actions, action_rows = model_actions(event_batch, intents, timestamp, model_service)
+    actions, action_rows, audit_rows = model_actions(
+        event_batch,
+        intents,
+        timestamp,
+        model_service,
+    )
     if actions:
-        targets = action_applier(
+        targets = apply_model_risk_actions(
             targets,
             actions,
+            actual_weights,
             max_net_exposure=cfg.risk.max_net_exposure,
+            action_applier=action_applier,
         )
     numeric = pd.to_numeric(targets.reindex(symbols), errors="coerce")
     if numeric.isna().any() or not np.isfinite(numeric).all():
@@ -198,140 +179,41 @@ def target_at_close(
     return DecisionOutcome(
         target_weights=numeric.astype(float),
         model_actions=tuple(action_rows),
+        model_audit=tuple(audit_rows),
     )
 
 
-def prepare_event_schedule(
-    events: Mapping[object, list[dict[str, object]]] | list[dict[str, object]] | None,
-    index: pd.DatetimeIndex,
-) -> EventSchedule:
-    batches: dict[pd.Timestamp, list[dict[str, object]]] = {}
-    audit: dict[pd.Timestamp, list[dict[str, object]]] = {}
-    if not events:
-        return EventSchedule(batches={}, audit={})
-
-    if isinstance(events, Mapping):
-        for key, raw_batch in events.items():
-            timestamp = _aware_utc_timestamp(key)
-            if timestamp is None or timestamp not in index or not isinstance(raw_batch, list):
-                continue
-            for event in raw_batch:
-                accepted, row = _validate_event(event, timestamp)
-                audit.setdefault(timestamp, []).append(row)
-                if accepted is not None:
-                    batches.setdefault(timestamp, []).append(accepted)
-    else:
-        first = pd.Timestamp(index[0])
-        last = pd.Timestamp(index[-1])
-        for event in events:
-            published, reason = _event_published_at(event)
-            if reason is not None:
-                audit.setdefault(first, []).append(_event_row(first, published, "rejected", reason))
-                continue
-            assert published is not None
-            timestamp = max(first, published.ceil("h"))
-            if timestamp > last:
-                audit.setdefault(last, []).append(
-                    _event_row(last, published, "rejected", "published_after_as_of")
-                )
-                continue
-            accepted, row = _validate_event(event, timestamp)
-            audit.setdefault(timestamp, []).append(row)
-            if accepted is not None:
-                batches.setdefault(timestamp, []).append(accepted)
-
-    return EventSchedule(
-        batches={key: tuple(value) for key, value in batches.items()},
-        audit={key: tuple(value) for key, value in audit.items()},
+def apply_model_risk_actions(
+    targets: pd.Series,
+    actions: Mapping[str, str],
+    actual_weights: pd.Series,
+    *,
+    max_net_exposure: float,
+    action_applier: Callable[..., pd.Series] = apply_event_actions,
+) -> pd.Series:
+    non_blocking = {symbol: action for symbol, action in actions.items() if action != "block_new"}
+    adjusted = action_applier(
+        targets,
+        non_blocking,
+        max_net_exposure=max_net_exposure,
     )
-
-
-def model_actions(
-    events: list[dict[str, object]],
-    intents: Mapping[str, str],
-    timestamp: pd.Timestamp,
-    model_service: ModelService | None,
-) -> tuple[dict[str, str], list[dict[str, object]]]:
-    if not events or model_service is None:
-        return {}, []
-    candidates = {symbol: side for symbol, side in intents.items() if side != "flat"}
-    try:
-        evaluated = model_service.evaluate(events, candidates, timestamp.to_pydatetime())
-    except (TypeError, ValueError, RuntimeError, TimeoutError):
-        return {}, []
-
-    actions: dict[str, str] = {}
-    rows: list[dict[str, object]] = []
-    valid_actions = {"neutral", "reduce_long", "reduce_short", "block_new"}
-    for item in evaluated:
-        symbol = getattr(item, "symbol", None)
-        action = getattr(item, "action", None)
-        if not isinstance(symbol, str) or action not in valid_actions:
+    current = pd.to_numeric(
+        actual_weights.reindex(adjusted.index, fill_value=0.0),
+        errors="coerce",
+    ).fillna(0.0)
+    for symbol, action in actions.items():
+        if action != "block_new" or symbol not in adjusted.index:
             continue
-        actions[symbol] = str(action)
-        rows.append(
-            {
-                "timestamp": timestamp,
-                "symbol": symbol,
-                "action": str(action),
-                "event_type": getattr(item, "event_type", None),
-                "severity": getattr(item, "severity", None),
-                "confidence": getattr(item, "confidence", None),
-                "valid_until": getattr(item, "valid_until", None),
-                "reason": getattr(item, "reason", None),
-            }
-        )
-    return actions, rows
-
-
-def _validate_event(
-    event: object,
-    timestamp: pd.Timestamp,
-) -> tuple[dict[str, object] | None, dict[str, object]]:
-    published, reason = _event_published_at(event)
-    if reason is None and published is not None and published > timestamp:
-        reason = "published_after_as_of"
-    if reason is not None:
-        return None, _event_row(timestamp, published, "rejected", reason)
-    assert isinstance(event, dict)
-    return event, _event_row(timestamp, published, "accepted", "")
-
-
-def _event_published_at(event: object) -> tuple[pd.Timestamp | None, str | None]:
-    if not isinstance(event, dict):
-        return None, "invalid_event"
-    if "published_at" not in event:
-        return None, "missing_published_at"
-    try:
-        published = pd.Timestamp(event["published_at"])
-    except (TypeError, ValueError):
-        return None, "invalid_published_at"
-    if pd.isna(published):
-        return None, "invalid_published_at"
-    if published.tzinfo is None:
-        return published, "naive_published_at"
-    return published.tz_convert("UTC"), None
-
-
-def _aware_utc_timestamp(value: object) -> pd.Timestamp | None:
-    try:
-        timestamp = pd.Timestamp(value)
-    except (TypeError, ValueError):
-        return None
-    if pd.isna(timestamp) or timestamp.tzinfo is None:
-        return None
-    return timestamp.tz_convert("UTC")
-
-
-def _event_row(
-    timestamp: pd.Timestamp,
-    published: pd.Timestamp | None,
-    status: str,
-    reason: str,
-) -> dict[str, object]:
-    return {
-        "timestamp": timestamp,
-        "published_at": published if published is not None else pd.NaT,
-        "status": status,
-        "reason": reason,
-    }
+        target = float(adjusted[symbol])
+        existing = float(current[symbol])
+        if existing > 1e-12 and target > 0.0:
+            adjusted.loc[symbol] = min(target, existing)
+        elif existing < -1e-12 and target < 0.0:
+            adjusted.loc[symbol] = max(target, existing)
+        else:
+            adjusted.loc[symbol] = 0.0
+    return action_applier(
+        adjusted,
+        {},
+        max_net_exposure=max_net_exposure,
+    )
