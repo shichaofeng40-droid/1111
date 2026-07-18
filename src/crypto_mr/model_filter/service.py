@@ -4,18 +4,19 @@ from datetime import datetime
 from pathlib import Path
 
 from crypto_mr.config import ModelConfig
-from crypto_mr.model_filter.active_actions import (
-    ActiveActionBook,
-    action_key,
-    deduplicated_actions,
-    latest_actions_by_symbol,
-)
+from crypto_mr.model_filter.active_actions import ActiveActionBook
 from crypto_mr.model_filter.audit import ProviderAttempt
 from crypto_mr.model_filter.cache import (
     append_cached_evaluation,
     read_cached_evaluation,
 )
-from crypto_mr.model_filter.evaluation import CachedEvaluation, ModelProvenance
+from crypto_mr.model_filter.evaluation import (
+    ActionKey,
+    ActiveRiskAction,
+    CachedEvaluation,
+    ModelProvenance,
+    action_key,
+)
 from crypto_mr.model_filter.provider_evaluation import (
     evaluate_providers,
     provider_metadata,
@@ -45,6 +46,7 @@ class ModelRiskService:
         self._batch_results: dict[str, CachedEvaluation] = {}
         self._active = ActiveActionBook()
         self._attempts: tuple[ProviderAttempt, ...] = ()
+        self._action_provenance: dict[ActionKey, ModelProvenance] = {}
 
     def audit_metadata(self) -> dict[str, str]:
         providers = [
@@ -64,6 +66,9 @@ class ModelRiskService:
     def attempt_trace(self) -> tuple[ProviderAttempt, ...]:
         return self._attempts
 
+    def action_provenance(self) -> dict[ActionKey, ModelProvenance]:
+        return dict(self._action_provenance)
+
     def evaluate(
         self,
         events: list[dict[str, object]],
@@ -72,6 +77,7 @@ class ModelRiskService:
     ) -> list[RiskAction]:
         """Preserve the candidate-filtered Task 6 API."""
         self._attempts = ()
+        self._action_provenance = {}
         if self._skip_legacy_evaluation(events):
             return []
         evaluation = self._evaluate_event_batch(
@@ -82,7 +88,9 @@ class ModelRiskService:
         )
         if evaluation is None:
             return []
-        return self._filter_actions(evaluation.actions, candidates, as_of)
+        actions = self._filter_actions(evaluation.actions, candidates, as_of)
+        self._action_provenance = {action_key(action): evaluation.provenance for action in actions}
+        return actions
 
     def evaluate_for_audit(
         self,
@@ -92,6 +100,7 @@ class ModelRiskService:
     ) -> list[RiskAction]:
         """Return schema-valid actions; the backtest owns policy validation."""
         self._attempts = ()
+        self._action_provenance = {}
         if self.config.mode == "off":
             self._attempts = (ProviderAttempt("service", "none", "skipped", "model_mode_off"),)
             return []
@@ -106,15 +115,26 @@ class ModelRiskService:
         )
         batch_actions: tuple[RiskAction, ...] = ()
         if evaluation is not None:
-            batch_actions = latest_actions_by_symbol(evaluation.actions)
-            self._active.update(batch_actions, evaluation.provenance, as_of)
+            batch_actions = evaluation.actions
+            active_actions = self._filter_actions(batch_actions, candidates, as_of)
+            self._active.replace_valid_batch(
+                tuple(ActiveRiskAction(action, evaluation.provenance) for action in active_actions)
+            )
+            self._action_provenance = {
+                action_key(action): evaluation.provenance for action in batch_actions
+            }
 
-        batch_keys = {action_key(action) for action in batch_actions}
+        batch_keys = {
+            action_key(action)
+            for action in batch_actions
+            if action.valid_until > as_of and self._allowed_for_candidate(action, candidates)
+        }
         active = self._read_active(as_of, exclude_keys=batch_keys)
-        return deduplicated_actions((*batch_actions, *active))
+        return [*batch_actions, *active]
 
     def active_actions(self, as_of: datetime) -> list[RiskAction]:
         self._attempts = ()
+        self._action_provenance = {}
         return self._read_active(as_of)
 
     def _skip_legacy_evaluation(self, events: list[dict[str, object]]) -> bool:
@@ -210,6 +230,8 @@ class ModelRiskService:
     ) -> list[RiskAction]:
         result = self._active.evaluate(as_of, exclude_keys=exclude_keys)
         self._attempts = (*self._attempts, *result.attempts)
+        for key, provenance in result.provenance:
+            self._action_provenance.setdefault(key, provenance)
         return list(result.actions)
 
     @staticmethod

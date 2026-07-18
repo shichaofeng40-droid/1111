@@ -4,6 +4,7 @@ from datetime import datetime
 from crypto_mr.model_filter.schema import RiskAction
 
 
+ActionKey = tuple[str, str, str]
 UNKNOWN_PROVIDER = "unknown-provider"
 UNKNOWN_MODEL = "unknown-model"
 UNKNOWN_PROMPT_VERSION = "unknown-prompt-version"
@@ -42,3 +43,7 @@ class CachedEvaluation:
 class ActiveRiskAction:
     action: RiskAction
     provenance: ModelProvenance
+
+
+def action_key(action: RiskAction) -> ActionKey:
+    return (action.symbol, action.action, action.valid_until.isoformat())

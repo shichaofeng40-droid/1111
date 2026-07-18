@@ -2,6 +2,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from crypto_mr.model_filter.evaluation import ActionKey, ModelProvenance
+
 
 AttemptStatus = Literal["success", "error", "invalid", "cache", "active", "skipped"]
 
@@ -43,10 +45,53 @@ def normalized_attempt_trace(service: object) -> tuple[ProviderAttempt, ...]:
     )
 
 
+def normalized_action_provenance(
+    service: object,
+) -> dict[ActionKey, ModelProvenance]:
+    provenance_method = getattr(service, "action_provenance", None)
+    if not callable(provenance_method):
+        return {}
+    try:
+        supplied = provenance_method()
+    except Exception:
+        return {}
+    if not isinstance(supplied, Mapping):
+        return {}
+
+    normalized: dict[ActionKey, ModelProvenance] = {}
+    for raw_key, raw_provenance in supplied.items():
+        key = _safe_action_key(raw_key)
+        if key is None:
+            continue
+        normalized[key] = ModelProvenance(
+            provider=_safe_metadata(
+                _field(raw_provenance, "provider"),
+                "unknown-provider",
+            ),
+            model=_safe_metadata(
+                _field(raw_provenance, "model"),
+                "unknown-model",
+            ),
+            prompt_version=_safe_metadata(
+                _field(raw_provenance, "prompt_version"),
+                "unknown-prompt-version",
+            ),
+        )
+    return normalized
+
+
 def _field(item: object, field: str) -> object:
     if isinstance(item, Mapping):
         return item.get(field)
     return getattr(item, field, None)
+
+
+def _safe_action_key(value: object) -> ActionKey | None:
+    if not isinstance(value, tuple) or len(value) != 3:
+        return None
+    if not all(isinstance(part, str) and 0 < len(part) <= 240 for part in value):
+        return None
+    return value
 
 
 def _safe_metadata(value: object, fallback: str) -> str:

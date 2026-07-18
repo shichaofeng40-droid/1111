@@ -285,18 +285,18 @@ class DeepSeekReviewProvider:
         try:
             actions = self.flash.analyze(events)
         except Exception as exc:
-            attempts.append(_provider_attempt(self.flash, "error", type(exc).__name__))
+            attempts.append(_provider_error_attempt(self.flash, type(exc).__name__))
             self._attempts = tuple(attempts)
             raise
-        attempts.append(_provider_attempt(self.flash, "success"))
+        attempts.append(_provider_response_attempt(self.flash, actions))
         if self._is_major(events) or self._has_low_confidence(actions):
             try:
                 reviewed = self.reviewer.analyze(events)
             except Exception as exc:
-                attempts.append(_provider_attempt(self.reviewer, "error", type(exc).__name__))
+                attempts.append(_provider_error_attempt(self.reviewer, type(exc).__name__))
                 self._attempts = tuple(attempts)
                 raise
-            attempts.append(_provider_attempt(self.reviewer, "success"))
+            attempts.append(_provider_response_attempt(self.reviewer, reviewed))
             self._attempts = tuple(attempts)
             return reviewed
         self._attempts = tuple(attempts)
@@ -335,16 +335,48 @@ class DeepSeekReviewProvider:
         return False
 
 
-def _provider_attempt(
+def _provider_response_attempt(
     provider: ModelProvider,
-    status: str,
-    error: str = "",
+    response: object,
+) -> ProviderAttempt:
+    status = "success"
+    reason = "provider_success"
+    error = ""
+    if not isinstance(response, list):
+        status = "invalid"
+        reason = "response_not_list"
+        error = "TypeError"
+    else:
+        try:
+            for item in response:
+                RiskAction.model_validate(item)
+        except Exception as exc:
+            status = "invalid"
+            reason = "schema_validation_failed"
+            error = type(exc).__name__
+    return ProviderAttempt(
+        provider=_provider_metadata(provider, "provider_name", "unknown-provider"),
+        model=_provider_metadata(provider, "model_name", "unknown-model"),
+        status=status,
+        reason=reason,
+        error=error,
+        prompt_version=_provider_metadata(
+            provider,
+            "prompt_version",
+            "unknown-prompt-version",
+        ),
+    )
+
+
+def _provider_error_attempt(
+    provider: ModelProvider,
+    error: str,
 ) -> ProviderAttempt:
     return ProviderAttempt(
         provider=_provider_metadata(provider, "provider_name", "unknown-provider"),
         model=_provider_metadata(provider, "model_name", "unknown-model"),
-        status="success" if status == "success" else "error",
-        reason="provider_success" if status == "success" else "provider_error",
+        status="error",
+        reason="provider_error",
         error=error,
         prompt_version=_provider_metadata(
             provider,

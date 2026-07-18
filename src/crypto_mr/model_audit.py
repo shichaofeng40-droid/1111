@@ -8,7 +8,16 @@ from typing import Any, Protocol
 import pandas as pd
 
 from crypto_mr.model_action_validation import safe_raw_action, validate_model_action
-from crypto_mr.model_filter.audit import normalized_attempt_trace
+from crypto_mr.model_filter.audit import (
+    normalized_action_provenance,
+    normalized_attempt_trace,
+)
+from crypto_mr.model_filter.evaluation import (
+    ActionKey,
+    ModelProvenance,
+    action_key,
+)
+from crypto_mr.model_filter.schema import RiskAction
 
 
 MODEL_ACTION_COLUMNS = (
@@ -97,6 +106,7 @@ def model_actions(
         )
 
     latency_ms = max(0.0, (time.monotonic() - started_at) * 1_000.0)
+    action_provenance = normalized_action_provenance(model_service)
     trace_rows = _attempt_audit_rows(
         model_service,
         timestamp=timestamp,
@@ -153,13 +163,19 @@ def model_actions(
     actions: dict[str, str] = {}
     rows: list[dict[str, object]] = []
     audit_rows: list[dict[str, object]] = list(trace_rows)
+    row_actions: set[tuple[str, str]] = set()
     for item in evaluated:
         validation = validate_model_action(item, candidates, timestamp)
+        action_metadata = _action_metadata(
+            validation.parsed_action,
+            action_provenance,
+            result_metadata,
+        )
         if validation.action is None:
             audit_rows.append(
                 _model_audit_row(
                     timestamp=timestamp,
-                    metadata=result_metadata,
+                    metadata=action_metadata,
                     input_hash=input_hash,
                     latency_ms=latency_ms,
                     raw_action=validation.raw_action,
@@ -171,23 +187,28 @@ def model_actions(
             )
             continue
         validated = validation.action
-        actions[validated.symbol] = validated.action
-        rows.append(
-            {
-                "timestamp": timestamp,
-                "symbol": validated.symbol,
-                "action": validated.action,
-                "event_type": validated.event_type,
-                "severity": validated.severity,
-                "confidence": validated.confidence,
-                "valid_until": validated.valid_until,
-                "reason": validated.reason,
-            }
-        )
+        current = actions.get(validated.symbol)
+        if current is None or _action_priority(validated.action) > _action_priority(current):
+            actions[validated.symbol] = validated.action
+        row_key = (validated.symbol, validated.action)
+        if row_key not in row_actions:
+            rows.append(
+                {
+                    "timestamp": timestamp,
+                    "symbol": validated.symbol,
+                    "action": validated.action,
+                    "event_type": validated.event_type,
+                    "severity": validated.severity,
+                    "confidence": validated.confidence,
+                    "valid_until": validated.valid_until,
+                    "reason": validated.reason,
+                }
+            )
+            row_actions.add(row_key)
         audit_rows.append(
             _model_audit_row(
                 timestamp=timestamp,
-                metadata=result_metadata,
+                metadata=action_metadata,
                 input_hash=input_hash,
                 latency_ms=latency_ms,
                 raw_action=validation.raw_action,
@@ -198,6 +219,31 @@ def model_actions(
             )
         )
     return actions, rows, audit_rows
+
+
+def _action_priority(action: str) -> int:
+    if action == "block_new":
+        return 3
+    if action in {"reduce_long", "reduce_short"}:
+        return 2
+    return 1
+
+
+def _action_metadata(
+    action: RiskAction | None,
+    provenance: Mapping[ActionKey, ModelProvenance],
+    fallback: Mapping[str, str],
+) -> dict[str, str]:
+    if action is None:
+        return dict(fallback)
+    supplied = provenance.get(action_key(action))
+    if supplied is None:
+        return dict(fallback)
+    return {
+        "provider": supplied.provider,
+        "model": supplied.model,
+        "prompt_version": supplied.prompt_version,
+    }
 
 
 def model_input_hash(

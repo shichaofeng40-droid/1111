@@ -2,7 +2,7 @@
 
 ## TDD Record
 
-All four review rounds were implemented test-first. Failing regressions were
+All five review rounds were implemented test-first. Failing regressions were
 observed before production changes for bankruptcy and intrabar adverse equity,
 held-position missing prices, rejected flat-candidate orders, next-open exits
 after universe removal, future events, result accounting ledgers, external
@@ -22,6 +22,13 @@ hour, gap protection therefore failed on the next following hour, real service
 filtering hid expired/unknown/wrong-direction actions from the outer audit,
 DeepSeek exposed only a composite wrapper model, and memory/disk cache hits lost
 the provider, model, and prompt version that produced the result.
+
+The fifth-round RED run proved that same-symbol actions were folded by
+`valid_until` before audit, invalid new actions replaced safe active actions,
+all returned actions inherited one trace row's provenance, and DeepSeek marked
+Flash/reviewer responses successful before validating the complete
+`RiskAction` schema. A separate RED case showed duplicate actions accumulating
+in active replay.
 
 ## Implemented
 
@@ -58,8 +65,17 @@ the provider, model, and prompt version that produced the result.
 - Schema-valid risk actions remain active at every decision timestamp while
   `valid_until > as_of`, including hours with no new events. Active replay never
   calls a provider; an action is exposed once at expiry so the outer audit
-  records `action_expired`, then it is removed. A newer event batch
-  deterministically replaces the same symbol's active action.
+  records `action_expired`, then only that action is removed.
+- Same-symbol batch actions reach outer validation without pre-audit folding.
+  Each item receives its own validated/rejected audit row. Effective conflicts
+  resolve conservatively as `block_new`, matching-side reduction, then
+  `neutral`; duplicate actions are deterministic and active replay retains the
+  longest-valid duplicate.
+- Active state can hold several actions for one symbol. A new event batch
+  replaces a symbol's prior set only when it contains a currently policy-valid
+  action. Expired, wrong-direction, and unknown-symbol actions remain visible
+  for that decision's audit but cannot enter active state or remove an older
+  safe action.
 - `evaluate()` retains its candidate-filtered Task 6 contract.
   `evaluate_for_audit()` returns complete schema-valid provider, memory-cache,
   disk-cache, and active results so the backtest alone audits expiry, unknown
@@ -69,6 +85,15 @@ the provider, model, and prompt version that produced the result.
   by reviewer, and reviewer failure retains both before fallback. Cache records
   persist the actual result provider/model/prompt version and mark memory versus
   disk only in the cache-hit reason.
+- Flash and reviewer outputs pass full `RiskAction` list/schema validation
+  before their trace can say `success`. Invalid internal traces retain the
+  precise submodel and fixed reason through fallback without raw output or
+  exception messages.
+- Every returned action has a safe
+  `(symbol, action, valid_until) -> ModelProvenance` mapping. Validated and
+  rejected outer audit rows use that action's provider/model/prompt across new
+  batches, active replay, and memory/disk cache; custom services without the
+  mapping retain deterministic fallback metadata.
 - New cache records use strict provenance fields. Legacy three-field JSONL
   records remain readable with explicit unknown provenance, while unexpected
   top-level or nested fields are rejected.
@@ -91,12 +116,12 @@ the provider, model, and prompt version that produced the result.
 ## Verification
 
 - `.venv/bin/python -m pytest -q tests/test_model_filter.py tests/test_backtest.py tests/test_backtest_universe.py`
-  - `145 passed in 169.83s`
+  - `157 passed in 114.52s`
 - `.venv/bin/python -m pytest -q`
-  - `246 passed in 305.44s`
+  - `258 passed in 219.55s`
 - `.venv/bin/python -m ruff check src tests`
   - `All checks passed!`
-- `.venv/bin/python -m ruff format --check` on all fourth-round changed Python
+- `.venv/bin/python -m ruff format --check` on all fifth-round changed Python
   files
   - `10 files already formatted`
 - `git diff --check`

@@ -37,14 +37,16 @@ def model_action(
     symbol: str = "BTCUSDT",
     action: str = "reduce_long",
     as_of: pd.Timestamp = pd.Timestamp("2026-01-05T00:00:00Z"),
+    severity: str = "high",
+    valid_hours: int = 4,
 ) -> dict[str, object]:
     return {
         "symbol": symbol,
         "action": action,
         "event_type": "exchange",
-        "severity": "high",
+        "severity": severity,
         "confidence": 0.9,
-        "valid_until": as_of + timedelta(hours=4),
+        "valid_until": as_of + timedelta(hours=valid_hours),
         "reason": "public risk",
     }
 
@@ -1258,6 +1260,155 @@ def test_model_block_new_persists_without_recalling_provider_until_expiry(
     assert expired["timestamp"].tolist() == [index[4]]
 
 
+def test_same_symbol_actions_are_audited_then_resolved_by_conservative_priority(
+    tmp_path: Path,
+) -> None:
+    as_of = pd.Timestamp("2026-01-05T00:00:00Z")
+
+    class Provider:
+        provider_name = "fixture-provider"
+        model_name = "fixture-model"
+        prompt_version = "fixture-prompt-v1"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            self.calls += 1
+            return [
+                model_action(
+                    action="block_new",
+                    as_of=as_of,
+                    severity="critical",
+                    valid_hours=4,
+                ),
+                model_action(
+                    action="neutral",
+                    as_of=as_of,
+                    severity="low",
+                    valid_hours=24,
+                ),
+            ]
+
+    provider = Provider()
+    service = ModelRiskService(
+        ModelConfig(),
+        [provider],
+        cache_path=tmp_path / "model-cache.jsonl",
+    )
+    event = [{"published_at": as_of, "headline": "Risk notice"}]
+
+    initial_actions, initial_rows, initial_audit = model_actions(
+        event,
+        {"BTCUSDT": "long"},
+        as_of,
+        service,
+    )
+    expiry_actions, expiry_rows, expiry_audit = model_actions(
+        [],
+        {"BTCUSDT": "long"},
+        as_of + timedelta(hours=4),
+        service,
+    )
+    later_actions, later_rows, _ = model_actions(
+        [],
+        {"BTCUSDT": "long"},
+        as_of + timedelta(hours=5),
+        service,
+    )
+
+    assert initial_actions == {"BTCUSDT": "block_new"}
+    assert [row["action"] for row in initial_rows] == ["block_new", "neutral"]
+    assert [row["validated_action"] for row in initial_audit if row["status"] == "validated"] == [
+        "block_new",
+        "neutral",
+    ]
+    assert expiry_actions == {"BTCUSDT": "neutral"}
+    assert [row["action"] for row in expiry_rows] == ["neutral"]
+    assert "action_expired" in {row["reason"] for row in expiry_audit}
+    assert later_actions == {"BTCUSDT": "neutral"}
+    assert [row["action"] for row in later_rows] == ["neutral"]
+    assert provider.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("invalid_action", "reason"),
+    [
+        (
+            model_action(
+                action="reduce_long",
+                as_of=pd.Timestamp("2026-01-04T20:00:00Z"),
+            ),
+            "action_expired",
+        ),
+        (model_action(action="reduce_short"), "candidate_direction_mismatch"),
+        (
+            model_action(symbol="ETHUSDT", action="reduce_long"),
+            "symbol_not_candidate",
+        ),
+    ],
+)
+def test_invalid_new_batch_action_cannot_replace_valid_active_action(
+    tmp_path: Path,
+    invalid_action: dict[str, object],
+    reason: str,
+) -> None:
+    as_of = pd.Timestamp("2026-01-05T00:00:00Z")
+
+    class Provider:
+        provider_name = "fixture-provider"
+        prompt_version = "fixture-prompt-v1"
+
+        def __init__(self) -> None:
+            self.model_name = "model-a"
+            self.response = [
+                model_action(
+                    action="block_new",
+                    as_of=as_of,
+                    valid_hours=12,
+                )
+            ]
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            return self.response
+
+    provider = Provider()
+    service = ModelRiskService(
+        ModelConfig(),
+        [provider],
+        cache_path=tmp_path / "model-cache.jsonl",
+    )
+    model_actions(
+        [{"published_at": as_of, "headline": "Initial"}],
+        {"BTCUSDT": "long"},
+        as_of,
+        service,
+    )
+    provider.model_name = "model-b"
+    provider.response = [invalid_action]
+
+    current_actions, _, current_audit = model_actions(
+        [{"published_at": as_of + timedelta(hours=1), "headline": "Invalid update"}],
+        {"BTCUSDT": "long"},
+        as_of + timedelta(hours=1),
+        service,
+    )
+    replay_actions, _, _ = model_actions(
+        [],
+        {"BTCUSDT": "long"},
+        as_of + timedelta(hours=2),
+        service,
+    )
+
+    assert current_actions == {"BTCUSDT": "block_new"}
+    assert reason in {row["reason"] for row in current_audit}
+    rejected = next(row for row in current_audit if row["reason"] == reason)
+    validated = next(row for row in current_audit if row["status"] == "validated")
+    assert rejected["model"] == "model-b"
+    assert validated["model"] == "model-a"
+    assert replay_actions == {"BTCUSDT": "block_new"}
+
+
 def test_outer_model_validation_accepts_an_existing_risk_action() -> None:
     action = RiskAction.model_validate(model_action())
 
@@ -1375,6 +1526,116 @@ def test_validated_action_uses_the_successful_fallback_provider_metadata() -> No
         ("qwen", "qwen-test", "success"),
         ("qwen", "qwen-test", "validated"),
     ]
+
+
+def test_each_action_keeps_its_provider_across_batches_and_active_replay(
+    tmp_path: Path,
+) -> None:
+    as_of = pd.Timestamp("2026-01-05T00:00:00Z")
+
+    class MutableProvider:
+        provider_name = "fixture-provider"
+
+        def __init__(self) -> None:
+            self.model_name = "model-a"
+            self.prompt_version = "prompt-a"
+            self.response = [
+                model_action(
+                    action="reduce_long",
+                    as_of=as_of,
+                    valid_hours=12,
+                )
+            ]
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            return self.response
+
+    provider = MutableProvider()
+    service = ModelRiskService(
+        ModelConfig(),
+        [provider],
+        cache_path=tmp_path / "model-cache.jsonl",
+    )
+    model_actions(
+        [{"published_at": as_of, "headline": "BTC review"}],
+        {"BTCUSDT": "long", "ETHUSDT": "long"},
+        as_of,
+        service,
+    )
+    provider.model_name = "model-b"
+    provider.prompt_version = "prompt-b"
+    provider.response = [
+        model_action(
+            symbol="ETHUSDT",
+            action="block_new",
+            as_of=as_of + timedelta(hours=1),
+            valid_hours=12,
+        )
+    ]
+
+    second_actions, _, second_audit = model_actions(
+        [{"published_at": as_of + timedelta(hours=1), "headline": "ETH review"}],
+        {"BTCUSDT": "long", "ETHUSDT": "long"},
+        as_of + timedelta(hours=1),
+        service,
+    )
+    replay_actions, _, replay_audit = model_actions(
+        [],
+        {"BTCUSDT": "long", "ETHUSDT": "long"},
+        as_of + timedelta(hours=2),
+        service,
+    )
+    provider.model_name = "model-c"
+    provider.prompt_version = "prompt-c"
+    provider.response = [
+        model_action(
+            action="neutral",
+            as_of=as_of + timedelta(hours=3),
+            valid_hours=12,
+        )
+    ]
+    replaced_actions, _, replaced_audit = model_actions(
+        [{"published_at": as_of + timedelta(hours=3), "headline": "BTC update"}],
+        {"BTCUSDT": "long", "ETHUSDT": "long"},
+        as_of + timedelta(hours=3),
+        service,
+    )
+
+    assert second_actions == {
+        "BTCUSDT": "reduce_long",
+        "ETHUSDT": "block_new",
+    }
+    assert _validated_action_sources(second_audit) == {
+        "reduce_long": ("fixture-provider", "model-a", "prompt-a"),
+        "block_new": ("fixture-provider", "model-b", "prompt-b"),
+    }
+    assert replay_actions == second_actions
+    assert _validated_action_sources(replay_audit) == {
+        "reduce_long": ("fixture-provider", "model-a", "prompt-a"),
+        "block_new": ("fixture-provider", "model-b", "prompt-b"),
+    }
+    assert replaced_actions == {
+        "BTCUSDT": "neutral",
+        "ETHUSDT": "block_new",
+    }
+    assert _validated_action_sources(replaced_audit) == {
+        "neutral": ("fixture-provider", "model-c", "prompt-c"),
+        "block_new": ("fixture-provider", "model-b", "prompt-b"),
+    }
+
+
+def _validated_action_sources(
+    audit: list[dict[str, object]],
+) -> dict[object, tuple[object, object, object]]:
+    return {
+        row["validated_action"]: (
+            row["provider"],
+            row["model"],
+            row["prompt_version"],
+        )
+        for row in audit
+        if row["status"] == "validated"
+    }
 
 
 def test_event_schedule_normalizes_published_at_without_mutating_input() -> None:

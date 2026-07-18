@@ -2,38 +2,45 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from crypto_mr.model_filter.audit import ProviderAttempt
-from crypto_mr.model_filter.evaluation import ActiveRiskAction, ModelProvenance
+from crypto_mr.model_filter.evaluation import (
+    ActionKey,
+    ActiveRiskAction,
+    ModelProvenance,
+    action_key,
+)
 from crypto_mr.model_filter.schema import RiskAction
-
-
-ActionKey = tuple[str, str, str]
 
 
 @dataclass(frozen=True)
 class ActiveActionResult:
     actions: tuple[RiskAction, ...]
     attempts: tuple[ProviderAttempt, ...]
+    provenance: tuple[tuple[ActionKey, ModelProvenance], ...]
 
 
 class ActiveActionBook:
     def __init__(self) -> None:
-        self._actions: dict[str, ActiveRiskAction] = {}
+        self._actions: dict[str, dict[ActionKey, ActiveRiskAction]] = {}
         self._reported_expiries: set[ActionKey] = set()
 
-    def update(
+    def replace_valid_batch(
         self,
-        actions: tuple[RiskAction, ...],
-        provenance: ModelProvenance,
-        as_of: datetime,
+        actions: tuple[ActiveRiskAction, ...],
     ) -> None:
-        for action in actions:
-            self._actions.pop(action.symbol, None)
-            key = action_key(action)
-            self._reported_expiries.discard(key)
-            if action.valid_until > as_of:
-                self._actions[action.symbol] = ActiveRiskAction(action, provenance)
-            else:
-                self._reported_expiries.add(key)
+        selected: dict[str, dict[str, ActiveRiskAction]] = {}
+        for active in actions:
+            symbol_actions = selected.setdefault(active.action.symbol, {})
+            current = symbol_actions.get(active.action.action)
+            if current is None or active.action.valid_until >= current.action.valid_until:
+                symbol_actions[active.action.action] = active
+        replacements = {
+            symbol: {action_key(active.action): active for active in symbol_actions.values()}
+            for symbol, symbol_actions in selected.items()
+        }
+        for symbol, replacement in replacements.items():
+            for key in replacement:
+                self._reported_expiries.discard(key)
+            self._actions[symbol] = replacement
 
     def evaluate(
         self,
@@ -44,54 +51,36 @@ class ActiveActionBook:
         excluded = exclude_keys or set()
         actions: list[RiskAction] = []
         attempts: list[ProviderAttempt] = []
-        expired_symbols: list[str] = []
-        for symbol, active in sorted(self._actions.items()):
-            action = active.action
-            key = action_key(action)
-            expired = action.valid_until <= as_of
-            if expired and key in self._reported_expiries:
-                expired_symbols.append(symbol)
+        provenance: list[tuple[ActionKey, ModelProvenance]] = []
+        expired: list[tuple[str, ActionKey]] = []
+        for symbol, symbol_actions in sorted(self._actions.items()):
+            for key, active in symbol_actions.items():
+                action = active.action
+                is_expired = action.valid_until <= as_of
+                if is_expired and key in self._reported_expiries:
+                    expired.append((symbol, key))
+                    continue
+                if key in excluded:
+                    continue
+                actions.append(action)
+                provenance.append((key, active.provenance))
+                attempts.append(_active_attempt(active, is_expired))
+                if is_expired:
+                    self._reported_expiries.add(key)
+                    expired.append((symbol, key))
+
+        for symbol, key in expired:
+            symbol_actions = self._actions.get(symbol)
+            if symbol_actions is None:
                 continue
-            actions.append(action)
-            if key not in excluded:
-                attempts.append(_active_attempt(active, expired))
-            if expired:
-                self._reported_expiries.add(key)
-                expired_symbols.append(symbol)
-
-        for symbol in expired_symbols:
-            self._actions.pop(symbol, None)
-        return ActiveActionResult(tuple(actions), tuple(attempts))
-
-
-def latest_actions_by_symbol(
-    actions: tuple[RiskAction, ...],
-) -> tuple[RiskAction, ...]:
-    selected: dict[str, tuple[int, RiskAction]] = {}
-    for index, action in enumerate(actions):
-        current = selected.get(action.symbol)
-        if current is None or (action.valid_until, index) >= (
-            current[1].valid_until,
-            current[0],
-        ):
-            selected[action.symbol] = (index, action)
-    return tuple(action for _, action in sorted(selected.values()))
-
-
-def deduplicated_actions(actions: tuple[RiskAction, ...]) -> list[RiskAction]:
-    seen: set[ActionKey] = set()
-    result: list[RiskAction] = []
-    for action in actions:
-        key = action_key(action)
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(action)
-    return result
-
-
-def action_key(action: RiskAction) -> ActionKey:
-    return (action.symbol, action.action, action.valid_until.isoformat())
+            symbol_actions.pop(key, None)
+            if not symbol_actions:
+                self._actions.pop(symbol, None)
+        return ActiveActionResult(
+            tuple(actions),
+            tuple(attempts),
+            tuple(provenance),
+        )
 
 
 def _active_attempt(active: ActiveRiskAction, expired: bool) -> ProviderAttempt:

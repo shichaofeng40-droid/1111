@@ -122,6 +122,8 @@ def _invalid_provider_trace(
 ) -> list[ProviderAttempt]:
     if not trace:
         return [provider_attempt(provider, "invalid", reason, error)]
+    if any(attempt.status == "invalid" for attempt in trace):
+        return trace
     invalid = list(trace)
     for index in range(len(invalid) - 1, -1, -1):
         attempt = invalid[index]

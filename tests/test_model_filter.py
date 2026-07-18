@@ -7,6 +7,9 @@ import pytest
 from pydantic import ValidationError
 
 from crypto_mr.config import ModelConfig
+from crypto_mr.model_filter.active_actions import action_key
+from crypto_mr.model_filter.audit import ProviderAttempt
+from crypto_mr.model_filter.evaluation import ModelProvenance
 from crypto_mr.model_filter.providers import (
     DeepSeekReviewProvider,
     OpenAICompatibleProvider,
@@ -384,7 +387,38 @@ def test_active_actions_replay_without_provider_and_expire_exactly_once() -> Non
     ] == []
 
 
-def test_unfiltered_action_survives_memory_disk_and_active_paths(
+def test_duplicate_action_is_not_folded_before_audit_but_active_keeps_longest() -> None:
+    provider = FakeProvider(
+        [
+            action_payload(
+                action="block_new",
+                valid_until=(AS_OF + timedelta(hours=4)).isoformat(),
+            ),
+            action_payload(
+                action="block_new",
+                valid_until=(AS_OF + timedelta(hours=8)).isoformat(),
+            ),
+        ]
+    )
+    service = ModelRiskService(ModelConfig(), [provider])
+    candidates = {"BTCUSDT": "long"}
+
+    initial = service.evaluate_for_audit(
+        [{"headline": "notice"}],
+        candidates,
+        AS_OF,
+    )
+    replay = service.evaluate_for_audit(
+        [],
+        candidates,
+        AS_OF + timedelta(hours=1),
+    )
+
+    assert len(initial) == 2
+    assert [action.valid_until for action in replay] == [AS_OF + timedelta(hours=8)]
+
+
+def test_unfiltered_invalid_action_survives_cache_but_never_becomes_active(
     tmp_path: Path,
 ) -> None:
     payload = action_payload(action="reduce_short")
@@ -409,9 +443,49 @@ def test_unfiltered_action_survives_memory_disk_and_active_paths(
     disk = disk_service.evaluate_for_audit(events, candidates, AS_OF)
 
     expected = [RiskAction.model_validate(payload)]
-    assert initial == memory == active == disk == expected
+    assert initial == memory == disk == expected
+    assert active == []
     assert provider.calls == 1
     assert disk_service.attempt_trace()[0].reason == "disk_cache_hit"
+
+
+def test_action_provenance_survives_memory_and_disk_cache(
+    tmp_path: Path,
+) -> None:
+    payload = action_payload()
+    action = RiskAction.model_validate(payload)
+    events = [{"headline": "provenance cache event"}]
+    candidates = {"BTCUSDT": "long"}
+    cache_path = tmp_path / "model-cache.jsonl"
+    provider = FakeProvider(
+        [payload],
+        provider_name="provider-a",
+        model_name="model-a",
+        prompt_version="prompt-a",
+    )
+    service = ModelRiskService(ModelConfig(), [provider], cache_path=cache_path)
+
+    service.evaluate_for_audit(events, candidates, AS_OF)
+    initial = service.action_provenance()
+    service.evaluate_for_audit(events, candidates, AS_OF)
+    memory = service.action_provenance()
+    disk_service = ModelRiskService(
+        ModelConfig(),
+        [FakeProvider(error=AssertionError("disk cache was not used"))],
+        cache_path=cache_path,
+    )
+    disk_service.evaluate_for_audit(events, candidates, AS_OF)
+    disk = disk_service.action_provenance()
+
+    expected = {
+        action_key(action): ModelProvenance(
+            provider="provider-a",
+            model="model-a",
+            prompt_version="prompt-a",
+        )
+    }
+    assert initial == memory == disk == expected
+    assert provider.calls == 1
 
 
 def test_new_event_batch_deterministically_replaces_same_symbol_action() -> None:
@@ -762,6 +836,164 @@ def test_deepseek_review_is_only_used_for_major_or_low_confidence_events(
         (attempt.provider, attempt.model, attempt.status, attempt.reason)
         for attempt in provider.attempt_trace()
     ] == [("deepseek", model, "success", "provider_success") for model in expected_models]
+
+
+@pytest.mark.parametrize(
+    ("events", "flash_response", "reason", "error"),
+    [
+        (
+            [{"headline": "Exchange hack confirmed"}],
+            {"raw": "MUST_NOT_BE_RECORDED"},
+            "response_not_list",
+            "TypeError",
+        ),
+        (
+            [{"headline": "Exchange hack confirmed"}],
+            [
+                {
+                    "symbol": "BTCUSDT",
+                    "action": "reduce_long",
+                    "event_type": "exchange",
+                    "severity": "high",
+                    "confidence": "MUST_NOT_BE_RECORDED",
+                    "valid_until": "2026-07-18T00:00:00Z",
+                    "reason": "invalid",
+                }
+            ],
+            "schema_validation_failed",
+            "ValidationError",
+        ),
+        (
+            [{"headline": "routine notice"}],
+            [
+                {
+                    "symbol": "BTCUSDT",
+                    "action": "reduce_long",
+                    "event_type": "exchange",
+                    "severity": "high",
+                    "confidence": 0.5,
+                    "valid_until": "2026-07-18T00:00:00Z",
+                }
+            ],
+            "schema_validation_failed",
+            "ValidationError",
+        ),
+    ],
+)
+def test_deepseek_flash_is_schema_validated_before_reviewer_success(
+    events: list[dict[str, object]],
+    flash_response: object,
+    reason: str,
+    error: str,
+) -> None:
+    flash = FakeProvider(
+        flash_response,
+        provider_name="deepseek",
+        model_name="flash-model",
+    )
+    reviewer = FakeProvider(
+        [action_payload(action="block_new")],
+        provider_name="deepseek",
+        model_name="reviewer-model",
+    )
+    provider = DeepSeekReviewProvider(flash, reviewer)
+
+    result = provider.analyze(events)
+    trace = provider.attempt_trace()
+
+    assert result == [action_payload(action="block_new")]
+    assert [
+        (attempt.model, attempt.status, attempt.reason, attempt.error) for attempt in trace
+    ] == [
+        ("flash-model", "invalid", reason, error),
+        ("reviewer-model", "success", "provider_success", ""),
+    ]
+    assert "MUST_NOT_BE_RECORDED" not in repr(trace)
+
+
+def test_deepseek_reviewer_is_schema_validated_before_fallback() -> None:
+    flash = FakeProvider(
+        [action_payload(confidence=0.5)],
+        provider_name="deepseek",
+        model_name="flash-model",
+    )
+    reviewer = FakeProvider(
+        [{"symbol": "BTCUSDT", "action": "MUST_NOT_BE_RECORDED"}],
+        provider_name="deepseek",
+        model_name="reviewer-model",
+    )
+    provider = DeepSeekReviewProvider(flash, reviewer)
+
+    result = provider.analyze([{"headline": "notice"}])
+    trace = provider.attempt_trace()
+
+    assert result == reviewer.response
+    assert [
+        (attempt.model, attempt.status, attempt.reason, attempt.error) for attempt in trace
+    ] == [
+        ("flash-model", "success", "provider_success", ""),
+        (
+            "reviewer-model",
+            "invalid",
+            "schema_validation_failed",
+            "ValidationError",
+        ),
+    ]
+    assert "MUST_NOT_BE_RECORDED" not in repr(trace)
+
+
+def test_provider_evaluation_preserves_internal_invalid_trace() -> None:
+    class InternallyValidatedProvider:
+        provider_name = "deepseek"
+        model_name = "wrapper"
+        prompt_version = "prompt-a"
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            return [{"symbol": "BTCUSDT", "action": "invalid"}]
+
+        def attempt_trace(self) -> tuple[ProviderAttempt, ...]:
+            return (
+                ProviderAttempt(
+                    "deepseek",
+                    "flash-model",
+                    "success",
+                    "provider_success",
+                    prompt_version="prompt-a",
+                ),
+                ProviderAttempt(
+                    "deepseek",
+                    "reviewer-model",
+                    "invalid",
+                    "schema_validation_failed",
+                    "ValidationError",
+                    "prompt-a",
+                ),
+            )
+
+    fallback = FakeProvider(
+        [action_payload(action="block_new")],
+        provider_name="qwen",
+        model_name="qwen-model",
+    )
+    service = ModelRiskService(
+        ModelConfig(),
+        [InternallyValidatedProvider(), fallback],
+    )
+
+    result = service.evaluate(
+        [{"headline": "notice"}],
+        {"BTCUSDT": "long"},
+        AS_OF,
+    )
+
+    assert [action.action for action in result] == ["block_new"]
+    assert [
+        (attempt.model, attempt.status, attempt.reason) for attempt in service.attempt_trace()
+    ] == [
+        ("flash-model", "success", "provider_success"),
+        ("reviewer-model", "invalid", "schema_validation_failed"),
+        ("qwen-model", "success", "provider_success"),
+    ]
 
 
 def test_deepseek_review_failure_falls_back_to_qwen_before_local() -> None:

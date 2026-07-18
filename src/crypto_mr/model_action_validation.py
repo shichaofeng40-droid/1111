@@ -11,6 +11,7 @@ from crypto_mr.model_filter.schema import RiskAction
 @dataclass(frozen=True)
 class ActionValidation:
     action: RiskAction | None
+    parsed_action: RiskAction | None
     raw_action: str
     reason: str
     error: str
@@ -27,6 +28,7 @@ def validate_model_action(
     except Exception as exc:
         return ActionValidation(
             action=None,
+            parsed_action=None,
             raw_action=raw_action,
             reason="schema_validation_failed",
             error=type(exc).__name__,
@@ -35,6 +37,7 @@ def validate_model_action(
     reason = _rejection_reason(action, candidates, as_of)
     return ActionValidation(
         action=None if reason is not None else action,
+        parsed_action=action,
         raw_action=raw_action,
         reason=reason or "",
         error="",
