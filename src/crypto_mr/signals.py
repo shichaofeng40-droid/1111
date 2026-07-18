@@ -44,7 +44,13 @@ def residual_zscore(
 
 def _extreme_trend_masks(
     close: pd.DataFrame, cfg: SignalConfig
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+) -> tuple[
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+]:
     valid_close = _valid_close(close)
     fast = valid_close.rolling(
         cfg.fast_ma_hours, min_periods=cfg.fast_ma_hours
@@ -61,36 +67,45 @@ def _extreme_trend_masks(
     strong_down = (valid_close < slow) & (fast < slow)
     extreme_up = strong_up & (returns_24h > threshold)
     extreme_down = strong_down & (returns_24h < -threshold)
-    return strong_up, strong_down, extreme_up, extreme_down
+    complete_inputs = (
+        valid_close.notna()
+        & fast.notna()
+        & slow.notna()
+        & returns_24h.notna()
+        & hourly_vol.notna()
+    )
+    return strong_up, strong_down, extreme_up, extreme_down, complete_inputs
 
 
 def trend_scale(close: pd.DataFrame, cfg: SignalConfig) -> pd.DataFrame:
-    strong_up, strong_down, extreme_up, extreme_down = _extreme_trend_masks(close, cfg)
-    valid = _valid_close(close).notna()
+    strong_up, strong_down, extreme_up, extreme_down, complete_inputs = (
+        _extreme_trend_masks(close, cfg)
+    )
     result: dict[str, pd.Series] = {}
     for symbol in close.columns:
         result[f"{symbol}_long"] = (
             pd.Series(1.0, index=close.index)
             .mask(strong_down[symbol], 0.5)
             .mask(extreme_down[symbol], 0.0)
-            .where(valid[symbol])
+            .where(complete_inputs[symbol])
         )
         result[f"{symbol}_short"] = (
             pd.Series(1.0, index=close.index)
             .mask(strong_up[symbol], 0.5)
             .mask(extreme_up[symbol], 0.0)
-            .where(valid[symbol])
+            .where(complete_inputs[symbol])
         )
     return pd.DataFrame(result, index=close.index)
 
 
 def market_stress(close: pd.DataFrame, cfg: SignalConfig) -> pd.Series:
-    stress = pd.Series(1.0, index=close.index, name="market_stress")
+    stress = pd.Series(np.nan, index=close.index, name="market_stress")
     if not {"BTCUSDT", "ETHUSDT"}.issubset(close.columns):
         return stress
 
-    _, _, extreme_up, extreme_down = _extreme_trend_masks(close, cfg)
+    _, _, extreme_up, extreme_down, complete_inputs = _extreme_trend_masks(close, cfg)
     aligned_extreme = (
         extreme_up["BTCUSDT"] & extreme_up["ETHUSDT"]
     ) | (extreme_down["BTCUSDT"] & extreme_down["ETHUSDT"])
-    return stress.mask(aligned_extreme, 0.5)
+    complete_market_inputs = complete_inputs["BTCUSDT"] & complete_inputs["ETHUSDT"]
+    return stress.mask(complete_market_inputs, 1.0).mask(aligned_extreme, 0.5)

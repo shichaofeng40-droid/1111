@@ -13,3 +13,29 @@ Verification completed with Python 3.12:
 - `python -m pytest`: 57 passed
 - `ruff check .`: passed
 - `git diff --check`: passed
+
+## Fix Record
+
+TDD baseline, using Python 3.12, recorded the targeted failures after adding
+the regression tests: `tests/test_signals.py` had 8 passing tests and 2
+failures. The failures showed that an incomplete trend window and incomplete
+BTC/ETH stress window were both emitted as `1.0`.
+
+The fix makes trend scaling require valid current prices plus complete fast MA,
+slow MA, 24-hour return, and 72-hour volatility inputs for each symbol. Both
+long and short scales now emit `NaN` when any required input is missing,
+non-positive, or lacks enough history. Market stress now emits `NaN` when BTC
+or ETH is unavailable or either required window is invalid; it emits `0.5`
+only for aligned extremes and `1.0` only for complete non-extreme data.
+
+Added coverage includes a deterministic non-constant market-factor beta and
+residual value, invalid-input propagation for trend and stress, complete
+non-extreme stress, and future-data invariance for factor, residual z-score,
+trend, and stress.
+
+Fix verification completed with Python 3.12:
+
+- `python -m pytest tests/test_signals.py -v`: 11 passed
+- `python -m pytest`: 62 passed
+- `ruff check .`: passed
+- `git diff --check`: passed
