@@ -73,6 +73,21 @@ def test_invalid_reference_prices_produce_nan_factor_and_signal() -> None:
     assert z.iloc[-1].isna().all()
 
 
+def test_infinite_close_produces_conservative_nan_signals() -> None:
+    close = price_frame()
+    close.loc[close.index[-1], "ETHUSDT"] = np.inf
+
+    factor = market_factor(close, ("BTCUSDT", "ETHUSDT"))
+    z = residual_zscore(close, ("BTCUSDT", "ETHUSDT"), SignalConfig())
+    scale = trend_scale(close, SignalConfig())
+    stress = market_stress(close, SignalConfig())
+
+    assert pd.isna(factor.iloc[-1])
+    assert z.iloc[-1].isna().all()
+    assert scale.iloc[-1][["ETHUSDT_long", "ETHUSDT_short"]].isna().all()
+    assert pd.isna(stress.iloc[-1])
+
+
 def test_zero_market_variance_produces_nan_zscores() -> None:
     close = pd.DataFrame(
         {"BTCUSDT": 100.0, "ETHUSDT": 50.0, "DOGEUSDT": 1.0},

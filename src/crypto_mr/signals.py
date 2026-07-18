@@ -5,7 +5,7 @@ from crypto_mr.config import SignalConfig
 
 
 def _valid_close(close: pd.DataFrame) -> pd.DataFrame:
-    return close.where(close > 0.0)
+    return close.where(np.isfinite(close) & (close > 0.0))
 
 
 def market_factor(close: pd.DataFrame, reference: tuple[str, ...]) -> pd.Series:

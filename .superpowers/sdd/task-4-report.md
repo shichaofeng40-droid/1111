@@ -39,3 +39,21 @@ Fix verification completed with Python 3.12:
 - `python -m pytest`: 62 passed
 - `ruff check .`: passed
 - `git diff --check`: passed
+
+## Infinite Close Fix
+
+The TDD baseline added an `np.inf` close regression covering market factor,
+residual z-score, trend scaling, and market stress. It recorded 11 passing
+tests and 1 expected failure: the affected market factor was emitted as
+positive infinity instead of conservative `NaN`.
+
+`_valid_close` now accepts only finite, positive prices. All four signal paths
+reuse this shared validation, so an infinite close produces `NaN` at every
+affected signal output.
+
+Verification completed with Python 3.12:
+
+- `python -m pytest tests/test_signals.py -v`: 12 passed
+- `python -m pytest`: 63 passed
+- `ruff check .`: passed
+- `git diff --check`: passed
