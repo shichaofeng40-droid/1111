@@ -70,6 +70,34 @@ def _one_fold_index() -> pd.DatetimeIndex:
     return month_starts.append(pd.DatetimeIndex([pd.Timestamp("2025-06-30T23:00:00Z")]))
 
 
+def _volatile_turnover_market_data() -> tuple[MarketData, pd.DatetimeIndex, pd.Index]:
+    index = pd.date_range("2026-01-01", periods=9, freq="h", tz="UTC")
+    symbols = pd.Index(SYMBOLS)
+    close = pd.DataFrame(100.0, index=index, columns=symbols)
+    close["DOGEUSDT"] = [100.0, 160.0, 65.0, 170.0, 60.0, 165.0, 70.0, 150.0, 100.0]
+    open_ = close.shift(1).fillna(close.iloc[0])
+    return (
+        MarketData(
+            open=open_,
+            high=pd.DataFrame(
+                np.maximum(open_, close) * 1.001,
+                index=index,
+                columns=symbols,
+            ),
+            low=pd.DataFrame(
+                np.minimum(open_, close) * 0.999,
+                index=index,
+                columns=symbols,
+            ),
+            close=close,
+            quote_volume=pd.DataFrame(100_000_000.0, index=index, columns=symbols),
+            funding_rate=pd.DataFrame(np.nan, index=index, columns=symbols),
+        ),
+        index,
+        symbols,
+    )
+
+
 def _stub_result(index: pd.DatetimeIndex, metadata: dict[str, object]) -> BacktestResult:
     symbols = pd.Index(["BTCUSDT", "ETHUSDT"])
     zero = pd.DataFrame(0.0, index=index, columns=symbols)
@@ -458,6 +486,134 @@ def test_random_baseline_fixed_permutation_preserves_turnover_counterexample(
     )
     assert random_targets.abs().max().max() <= app_config.risk.max_symbol_weight + 1e-12
     assert random_targets.abs().sum(axis=1).max() <= app_config.risk.max_gross_exposure + 1e-12
+
+
+def test_random_baseline_calibrates_realized_turnover_after_volatile_permutation(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config,
+) -> None:
+    monkeypatch.setattr(
+        baselines,
+        "attach_result_audit",
+        lambda result, *args, **kwargs: result,
+    )
+    data, index, symbols = _volatile_turnover_market_data()
+    primary_targets = pd.DataFrame(0.0, index=index, columns=symbols)
+    primary_targets["XRPUSDT"] = 0.10
+    primary_targets["SUIUSDT"] = -0.10
+    primary = run_weight_plan(data, app_config, primary_targets)
+    base_plan, permutation = baselines._random_turnover_plan(
+        index,
+        symbols,
+        primary,
+        app_config,
+    )
+    uncalibrated = run_weight_plan(data, app_config, base_plan)
+
+    primary_turnover = float(compute_metrics(primary)["turnover"])
+    uncalibrated_turnover = float(compute_metrics(uncalibrated)["turnover"])
+    assert permutation["XRPUSDT"] == "DOGEUSDT"
+    assert primary_turnover == pytest.approx(0.2028, abs=0.003)
+    assert uncalibrated_turnover == pytest.approx(0.81875, abs=0.02)
+
+    result = run_random_baseline(
+        data,
+        app_config,
+        primary_result=primary,
+    )
+    repeated = run_random_baseline(
+        data,
+        app_config,
+        primary_result=primary,
+    )
+
+    actual_turnover = float(compute_metrics(result)["turnover"])
+    assert abs(actual_turnover / primary_turnover - 1.0) <= 0.02
+    assert result.metadata["target_turnover"] == pytest.approx(primary_turnover)
+    assert result.metadata["actual_turnover"] == pytest.approx(actual_turnover)
+    assert result.metadata["ratio"] == pytest.approx(actual_turnover / primary_turnover)
+    assert result.metadata["scale"] > 0.0
+    assert 1 <= result.metadata["iterations"] <= 6
+    assert result.metadata["matched"] is True
+    pd.testing.assert_frame_equal(result.target_weights, repeated.target_weights)
+    pd.testing.assert_series_equal(result.equity, repeated.equity)
+    scheduled = result.target_weights.dropna(how="all").fillna(0.0)
+    assert np.allclose(scheduled.sum(axis=1), 0.0, atol=1e-12)
+    assert scheduled.abs().max().max() <= app_config.risk.max_symbol_weight + 1e-12
+    assert scheduled.abs().sum(axis=1).max() <= app_config.risk.max_gross_exposure + 1e-12
+
+
+def test_random_baseline_zero_primary_turnover_stays_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config,
+) -> None:
+    monkeypatch.setattr(
+        baselines,
+        "attach_result_audit",
+        lambda result, *args, **kwargs: result,
+    )
+    index = pd.date_range("2026-01-01", periods=4, freq="h", tz="UTC")
+    data = _market_data(index)
+    zero_targets = pd.DataFrame(0.0, index=index, columns=SYMBOLS)
+    primary = run_weight_plan(data, app_config, zero_targets)
+
+    result = run_random_baseline(
+        data,
+        app_config,
+        primary_result=primary,
+    )
+
+    assert compute_metrics(primary)["turnover"] == 0.0
+    assert compute_metrics(result)["turnover"] == 0.0
+    assert result.metadata["target_turnover"] == 0.0
+    assert result.metadata["actual_turnover"] == 0.0
+    assert result.metadata["ratio"] == 1.0
+    assert result.metadata["scale"] == 0.0
+    assert result.metadata["iterations"] == 1
+    assert result.metadata["matched"] is True
+
+
+def test_random_baseline_uses_seeded_high_turnover_plan_when_fixed_plan_is_capped(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config,
+) -> None:
+    monkeypatch.setattr(
+        baselines,
+        "attach_result_audit",
+        lambda result, *args, **kwargs: result,
+    )
+    data, index, symbols = _volatile_turnover_market_data()
+    primary_targets = pd.DataFrame(0.0, index=index, columns=symbols)
+    primary_targets["DOGEUSDT"] = 0.10
+    primary_targets["BTCUSDT"] = -0.10
+    primary = run_weight_plan(data, app_config, primary_targets)
+    fixed_plan, permutation = baselines._random_turnover_plan(
+        index,
+        symbols,
+        primary,
+        app_config,
+    )
+    fixed = run_weight_plan(data, app_config, fixed_plan)
+
+    target_turnover = float(compute_metrics(primary)["turnover"])
+    assert permutation["DOGEUSDT"] == "SUIUSDT"
+    assert compute_metrics(fixed)["turnover"] < target_turnover * 0.5
+
+    result = run_random_baseline(
+        data,
+        app_config,
+        primary_result=primary,
+    )
+
+    actual_turnover = float(compute_metrics(result)["turnover"])
+    assert abs(actual_turnover / target_turnover - 1.0) <= 0.05
+    assert result.metadata["calibration_plan"] == "high_turnover"
+    assert result.metadata["matched"] is True
+    assert result.metadata["iterations"] <= 6
+    scheduled = result.target_weights.dropna(how="all").fillna(0.0)
+    assert np.allclose(scheduled.sum(axis=1), 0.0, atol=1e-12)
+    assert scheduled.abs().max().max() <= app_config.risk.max_symbol_weight + 1e-12
+    assert scheduled.abs().sum(axis=1).max() <= app_config.risk.max_gross_exposure + 1e-12
 
 
 def test_five_baselines_are_independent_cost_aware_and_deterministic(

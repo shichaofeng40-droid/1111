@@ -40,10 +40,19 @@ and monkeypatched signal-path assertions for both ablations.
 - Seed `20260717` creates one fixed symbol permutation for the entire run.
 - Every scheduled primary target vector is permuted without changing its net
   exposure, gross exposure, per-symbol values, or hourly target L1 change.
-- No random target may exceed configured gross or symbol limits.
-- Metadata records the seed, permutation, primary turnover, random turnover,
-  and their ratio. A fixed-price replay is within 5% realized-turnover error
-  and deterministic reruns reproduce targets and equity exactly.
+- The fixed plan is executed once and its realized turnover is measured. A
+  bounded global scale is then updated deterministically from target/actual
+  turnover, with at most six cached account runs.
+- Scale is capped by symbol, gross, and net risk limits. A zero-turnover
+  primary always produces a zero-turnover random account.
+- If the fixed permutation cannot reach the target within its scale cap, a
+  seeded per-rebalance permutation plan supplies a higher-turnover bound. Plan
+  choice depends only on turnover matching, never future return direction.
+- Results within 2% are preferred. A result outside 5% raises `RuntimeError`
+  instead of being labeled same-turnover.
+- Metadata records `target_turnover`, `actual_turnover`, `ratio`, `scale`,
+  `iterations`, `matched`, the seed, and calibration plan. Deterministic reruns
+  reproduce targets and equity exactly.
 
 ### Timestamp Validation
 
@@ -85,6 +94,11 @@ executors. Real fixed-price random execution, deterministic replay, cost
 booking, PnL reconciliation, and both main-backtest ablation routes remain
 covered by dedicated tests.
 
+The final realized-turnover review fix adds a volatile DOGE permutation
+counterexample corresponding to the reviewer-reported approximately
+`0.2028` primary versus `0.81875` uncalibrated turnover, plus zero-turnover and
+scale-cap fallback cases.
+
 ## Verification
 
 - Task 8 focused suite:
@@ -99,6 +113,13 @@ covered by dedicated tests.
   passed
 - Full repository test, run once after focused verification:
   `286 passed in 1612.22s (0:26:52)`
+- Final realized-turnover focused and related execution tests:
+  `10 passed in 207.23s (0:03:27)`
+- Fresh final random-turnover core verification after fixture cleanup:
+  `4 passed in 174.66s (0:02:54)`
+- The full repository suite was not repeated for the final localized
+  `baselines.py` fix, per the task instruction. The preceding `286 passed`
+  remains the last full-suite result.
 
 ## Files
 
@@ -124,8 +145,8 @@ This review fix does not expand or alter those earlier formatting-only changes.
   added.
 - Bankruptcy penalties prevent selection bias; they do not predict future
   solvency.
-- Fixed target permutation makes turnover structurally comparable. With
-  changing symbol prices, realized turnover can differ and the recorded ratio
-  makes that difference auditable.
+- Fixed target permutation alone is only structurally comparable. The final
+  benchmark therefore measures and calibrates realized turnover; failure to
+  get within 5% is explicit.
 - Trend-only uses fast/slow direction, while market stress remains the same
   shared portfolio risk overlay used by main.
