@@ -60,8 +60,11 @@ def compute_candidate_diagnostics(
     returns: pd.DataFrame,
     reference: tuple[str, ...],
     candidates: tuple[str, ...],
+    as_of: datetime,
+    liquidity_stats: pd.DataFrame,
+    cfg: UniverseConfig,
 ) -> pd.DataFrame:
-    """Compute candidate diagnostics solely from fully observable trailing returns."""
+    """Compute candidate diagnostics from information observable at ``as_of``."""
     diagnostics = pd.DataFrame(
         index=pd.Index(candidates, dtype="object"),
         columns=[
@@ -79,14 +82,47 @@ def compute_candidate_diagnostics(
     diagnostics["data_ok"] = False
     diagnostics["eligible"] = False
     diagnostics.attrs["reference"] = tuple(reference)
+    liquidity_required = {
+        "listing_days",
+        "median_quote_volume",
+        "p10_quote_volume",
+        "missing_rate",
+    }
+    if not liquidity_required.issubset(liquidity_stats.columns):
+        return diagnostics
+
+    stats = liquidity_stats.reindex(candidates).loc[:, sorted(liquidity_required)]
+    numeric_stats = stats.apply(pd.to_numeric, errors="coerce")
+    finite_stats = numeric_stats.apply(np.isfinite).all(axis=1)
+    diagnostics["median_quote_volume"] = numeric_stats["median_quote_volume"]
+    diagnostics["liquid"] = (
+        finite_stats
+        & (numeric_stats["listing_days"] >= cfg.listing_days)
+        & (numeric_stats["median_quote_volume"] >= cfg.median_daily_quote_volume)
+        & (numeric_stats["p10_quote_volume"] >= cfg.p10_daily_quote_volume)
+    )
+    quality_ok = finite_stats & (numeric_stats["missing_rate"] <= cfg.max_missing_rate)
+
     if not reference or not _has_required_return_columns(returns, reference, candidates):
         return diagnostics
 
-    history = returns.loc[:, list(dict.fromkeys((*reference, *candidates)))].tail(DIAGNOSTIC_HOURS)
+    as_of_utc = pd.Timestamp(as_of)
+    if as_of_utc.tzinfo is None or not isinstance(returns.index, pd.DatetimeIndex):
+        return diagnostics
+    as_of_utc = as_of_utc.tz_convert("UTC")
+    if returns.index.tz is None:
+        return diagnostics
+    visible = returns.copy()
+    visible.index = visible.index.tz_convert("UTC")
+    visible = visible.sort_index()
+    history = visible.loc[
+        visible.index <= as_of_utc,
+        list(dict.fromkeys((*reference, *candidates))),
+    ].tail(DIAGNOSTIC_HOURS)
     if len(history) < DIAGNOSTIC_HOURS:
         return diagnostics
 
-    market = history.loc[:, list(reference)].mean(axis=1)
+    market = history.loc[:, list(reference)].median(axis=1, skipna=False)
     if not _is_finite_nonconstant(market):
         return diagnostics
 
@@ -103,20 +139,15 @@ def compute_candidate_diagnostics(
         residuals = _residuals(candidate_returns, market)
         if residuals is None:
             continue
-        window_share = _reverting_window_share(residuals)
+        window_share = _reverting_window_share(residuals, cfg.max_vr24)
         vr24 = variance_ratio(residuals)
         if not all(np.isfinite(value) for value in (correlation, vr24, window_share)):
             continue
         diagnostics.loc[candidate, "market_correlation"] = correlation
         diagnostics.loc[candidate, "vr24"] = vr24
         diagnostics.loc[candidate, "reverting_window_share"] = window_share
-        diagnostics.loc[candidate, "liquid"] = True
-        diagnostics.loc[candidate, "data_ok"] = True
-        diagnostics.loc[candidate, "eligible"] = _default_eligible(
-            correlation=float(correlation),
-            vr24=vr24,
-            reverting_window_share=window_share,
-        )
+        diagnostics.loc[candidate, "data_ok"] = bool(quality_ok.loc[candidate])
+    diagnostics["eligible"] = eligible_mask(diagnostics, cfg)
     return diagnostics
 
 
@@ -130,17 +161,19 @@ def eligible_mask(diagnostics: pd.DataFrame, cfg: UniverseConfig) -> pd.Series:
         "data_ok",
     }
     if not required.issubset(diagnostics.columns):
-        return diagnostics.get("eligible", pd.Series(False, index=diagnostics.index)).fillna(False).astype(bool)
+        return pd.Series(False, index=diagnostics.index, dtype=bool)
 
-    metrics = diagnostics.loc[:, ["market_correlation", "vr24", "reverting_window_share"]]
-    finite = metrics.apply(pd.to_numeric, errors="coerce").apply(np.isfinite).all(axis=1)
+    metrics = diagnostics.loc[
+        :, ["market_correlation", "vr24", "reverting_window_share"]
+    ].apply(pd.to_numeric, errors="coerce")
+    finite = metrics.apply(np.isfinite).all(axis=1)
     return (
         finite
         & (metrics["market_correlation"] >= cfg.min_market_correlation)
         & (metrics["vr24"] <= cfg.max_vr24)
         & (metrics["reverting_window_share"] >= cfg.min_reverting_window_share)
-        & diagnostics["liquid"].fillna(False).astype(bool)
-        & diagnostics["data_ok"].fillna(False).astype(bool)
+        & diagnostics["liquid"].eq(True)
+        & diagnostics["data_ok"].eq(True)
     )
 
 
@@ -199,7 +232,7 @@ def _residuals(candidate: pd.Series, market: pd.Series) -> pd.Series | None:
     return residuals
 
 
-def _reverting_window_share(residuals: pd.Series) -> float:
+def _reverting_window_share(residuals: pd.Series, threshold: float) -> float:
     if len(residuals) < REVERSION_WINDOW_HOURS:
         return float("nan")
     ratios = [
@@ -209,13 +242,9 @@ def _reverting_window_share(residuals: pd.Series) -> float:
     valid = [ratio for ratio in ratios if np.isfinite(ratio)]
     if not valid:
         return float("nan")
-    return float(np.mean(np.asarray(valid) <= 1.0))
+    return float(np.mean(np.asarray(valid) <= threshold))
 
 
-def _default_eligible(correlation: float, vr24: float, reverting_window_share: float) -> bool:
-    return correlation >= 0.75 and vr24 <= 1.0 and reverting_window_share >= 0.60
-
-
-def _liquidity_sort_key(diagnostics: pd.DataFrame, symbol: str) -> tuple[float, str]:
+def _liquidity_sort_key(diagnostics: pd.DataFrame, symbol: str) -> float:
     value = pd.to_numeric(diagnostics.loc[symbol, "median_quote_volume"], errors="coerce")
-    return (float(value) if np.isfinite(value) else float("-inf"), symbol)
+    return float(value) if np.isfinite(value) else float("-inf")
