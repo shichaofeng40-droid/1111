@@ -11,6 +11,7 @@ from crypto_mr.model_filter.providers import (
     DeepSeekReviewProvider,
     OpenAICompatibleProvider,
     create_providers,
+    public_events,
 )
 from crypto_mr.model_filter.schema import RiskAction
 from crypto_mr.model_filter.service import ModelRiskService
@@ -61,6 +62,10 @@ class FakeProvider:
         if self.error is not None:
             raise self.error
         return self.response
+
+
+class StringSubclass(str):
+    pass
 
 
 @pytest.mark.parametrize(
@@ -312,6 +317,85 @@ def test_local_provider_has_no_auth_and_does_not_require_cloud_keys(
     assert provider.analyze([{"headline": "public notice"}]) == []
     assert len(requests) == 1
     assert "authorization" not in requests[0].headers
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {
+            "headline": "public notice",
+            "summary": {"details": {"api_key": "nested-secret"}},
+        },
+        {
+            "headline": "public notice",
+            "symbols": {"symbol": "BTCUSDT"},
+        },
+        {
+            "headline": "public notice",
+            "url": "https://exchange.example/notices/1?api_key=secret",
+        },
+        {
+            "headline": "public notice",
+            "url": "https://exchange.example/notices/1#access_token=secret",
+        },
+    ],
+)
+def test_invalid_cloud_events_are_not_sent_and_fall_back(
+    event: dict[str, object],
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=completion_response([]))
+
+    cloud = OpenAICompatibleProvider(
+        base_url="https://model.example/v1",
+        api_key_env=None,
+        model="cloud-model",
+        timeout_seconds=3.0,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    fallback = FakeProvider([action_payload()])
+    service = ModelRiskService(ModelConfig(), [cloud, fallback])
+
+    result = service.evaluate([event], {"BTCUSDT": "long"}, AS_OF)
+
+    assert result == [RiskAction.model_validate(action_payload())]
+    assert fallback.calls == 1
+    assert requests == []
+
+
+def test_public_event_sanitizer_accepts_an_ordinary_public_url() -> None:
+    event = {
+        "headline": "public notice",
+        "url": "https://exchange.example/notices/1?page=2#details",
+    }
+
+    assert public_events([event]) == [event]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"headline": b"bytes are not public text"},
+        {"headline": ["nested", "list"]},
+        {"headline": object()},
+        {"headline": StringSubclass("subclass")},
+        {"headline": "public notice", "symbols": ["BTCUSDT", ["ETHUSDT"]]},
+        {"headline": "x" * 4_001},
+        {"headline": "public notice", "url": "ftp://exchange.example/notices/1"},
+        {
+            "headline": "public notice",
+            "url": "https://user:password@exchange.example/notices/1",
+        },
+    ],
+)
+def test_public_event_sanitizer_rejects_non_public_field_values(
+    event: dict[str, object],
+) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        public_events([event])
 
 
 @pytest.mark.parametrize(
@@ -598,7 +682,7 @@ def test_expired_cache_is_not_reused(tmp_path: Path) -> None:
     assert replacement.calls == 1
 
 
-def test_same_failed_batch_starts_regular_analysis_only_once() -> None:
+def test_failed_batches_are_retried_without_a_negative_memory_cache() -> None:
     flash = FakeProvider(error=TimeoutError("cloud unavailable"))
     qwen = FakeProvider(error=TimeoutError("cloud unavailable"))
     local = FakeProvider(error=TimeoutError("local unavailable"))
@@ -607,7 +691,90 @@ def test_same_failed_batch_starts_regular_analysis_only_once() -> None:
 
     assert service.evaluate(events, {"BTCUSDT": "long"}, AS_OF) == []
     assert service.evaluate(events, {"BTCUSDT": "long"}, AS_OF) == []
-    assert (flash.calls, qwen.calls, local.calls) == (1, 1, 1)
+    assert (flash.calls, qwen.calls, local.calls) == (2, 2, 2)
+
+
+def test_failed_provider_result_is_not_kept_as_a_negative_memory_cache() -> None:
+    provider = FakeProvider(error=TimeoutError("provider unavailable"))
+    service = ModelRiskService(ModelConfig(), [provider])
+    events = [{"headline": "notice"}]
+
+    assert service.evaluate(events, {"BTCUSDT": "long"}, AS_OF) == []
+    provider.error = None
+    provider.response = [action_payload()]
+
+    assert service.evaluate(events, {"BTCUSDT": "long"}, AS_OF) == [
+        RiskAction.model_validate(action_payload())
+    ]
+    assert provider.calls == 2
+
+
+def test_empty_provider_result_is_not_kept_as_a_negative_memory_cache() -> None:
+    provider = FakeProvider([])
+    service = ModelRiskService(ModelConfig(), [provider])
+    events = [{"headline": "notice"}]
+
+    assert service.evaluate(events, {"BTCUSDT": "long"}, AS_OF) == []
+    provider.response = [action_payload()]
+
+    assert service.evaluate(events, {"BTCUSDT": "long"}, AS_OF) == [
+        RiskAction.model_validate(action_payload())
+    ]
+    assert provider.calls == 2
+
+
+def test_expired_memory_actions_are_evicted_and_analyzed_again() -> None:
+    provider = FakeProvider([action_payload(valid_until="2026-07-18T00:00:00Z")])
+    service = ModelRiskService(ModelConfig(), [provider])
+    events = [{"headline": "notice"}]
+
+    assert service.evaluate(events, {"BTCUSDT": "long"}, AS_OF) == [
+        RiskAction.model_validate(action_payload(valid_until="2026-07-18T00:00:00Z"))
+    ]
+    provider.response = [
+        action_payload(action="block_new", valid_until="2026-07-20T00:00:00Z")
+    ]
+
+    result = service.evaluate(
+        events,
+        {"BTCUSDT": "long"},
+        datetime(2026, 7, 19, tzinfo=timezone.utc),
+    )
+
+    assert [action.action for action in result] == ["block_new"]
+    assert provider.calls == 2
+
+
+def test_filtered_memory_actions_are_evicted_and_analyzed_again() -> None:
+    provider = FakeProvider([action_payload(action="reduce_long")])
+    service = ModelRiskService(ModelConfig(), [provider])
+    events = [{"headline": "notice"}]
+
+    assert service.evaluate(events, {"BTCUSDT": "long"}, AS_OF) == [
+        RiskAction.model_validate(action_payload(action="reduce_long"))
+    ]
+    provider.response = [action_payload(action="block_new")]
+
+    result = service.evaluate(events, {"BTCUSDT": "short"}, AS_OF)
+
+    assert [action.action for action in result] == ["block_new"]
+    assert provider.calls == 2
+
+
+def test_invalid_utf8_cache_is_treated_as_a_cache_miss(tmp_path: Path) -> None:
+    cache_path = tmp_path / "model_cache.jsonl"
+    cache_path.write_bytes(b"\xff\xfe")
+    provider = FakeProvider([action_payload()])
+    service = ModelRiskService(ModelConfig(), [provider], cache_path=cache_path)
+
+    result = service.evaluate(
+        [{"headline": "notice"}],
+        {"BTCUSDT": "long"},
+        AS_OF,
+    )
+
+    assert result == [RiskAction.model_validate(action_payload())]
+    assert provider.calls == 1
 
 
 def test_invalid_actions_are_not_written_to_cache(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
 import hashlib
 import json
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -9,6 +10,12 @@ from crypto_mr.model_filter.schema import RiskAction
 
 
 DEFAULT_CACHE_PATH = Path("data/model_cache.jsonl")
+
+
+@dataclass(frozen=True)
+class _MemoryCacheEntry:
+    actions: tuple[RiskAction, ...]
+    expires_at: datetime
 
 
 class ModelRiskService:
@@ -22,7 +29,7 @@ class ModelRiskService:
         self.config = config
         self.providers = providers
         self.cache_path = cache_path
-        self._batch_results: dict[str, tuple[RiskAction, ...]] = {}
+        self._batch_results: dict[str, _MemoryCacheEntry] = {}
 
     def evaluate(
         self,
@@ -34,34 +41,62 @@ class ModelRiskService:
             return []
         try:
             input_hash = event_batch_hash(events)
-        except (TypeError, ValueError):
-            return []
+        except (TypeError, UnicodeError, ValueError):
+            return self._analyze(events, candidates, as_of, input_hash=None)
 
-        if input_hash in self._batch_results:
-            return self._filter_actions(
-                self._batch_results[input_hash],
-                candidates,
-                as_of,
-            )
+        memory_entry = self._batch_results.get(input_hash)
+        if memory_entry is not None:
+            try:
+                if memory_entry.expires_at > as_of:
+                    filtered = self._filter_actions(
+                        memory_entry.actions,
+                        candidates,
+                        as_of,
+                    )
+                    if filtered:
+                        return filtered
+            except TypeError:
+                pass
+            self._batch_results.pop(input_hash, None)
 
         cached = self._read_cache(input_hash, as_of)
         if cached is not None:
-            self._batch_results[input_hash] = tuple(cached)
-            return self._filter_actions(cached, candidates, as_of)
+            filtered = self._filter_actions(cached, candidates, as_of)
+            if filtered:
+                self._remember(input_hash, cached)
+                return filtered
 
+        return self._analyze(events, candidates, as_of, input_hash=input_hash)
+
+    def _analyze(
+        self,
+        events: list[dict[str, object]],
+        candidates: dict[str, str],
+        as_of: datetime,
+        *,
+        input_hash: str | None,
+    ) -> list[RiskAction]:
         for provider in self.providers:
             try:
                 raw = provider.analyze(events)
                 if not isinstance(raw, list):
                     raise TypeError("provider output must be a list")
                 actions = [RiskAction.model_validate(item) for item in raw]
-                self._batch_results[input_hash] = tuple(actions)
-                self._write_cache(input_hash, actions, as_of)
+                active = self._unexpired(actions, as_of)
+                if input_hash is not None and active:
+                    self._remember(input_hash, active)
+                    self._write_cache(input_hash, active, as_of)
                 return self._filter_actions(actions, candidates, as_of)
             except Exception:
                 continue
-        self._batch_results[input_hash] = ()
         return []
+
+    def _remember(self, input_hash: str, actions: list[RiskAction]) -> None:
+        action_tuple = tuple(actions)
+        self._batch_results[input_hash] = _MemoryCacheEntry(
+            actions=action_tuple,
+            expires_at=max(action.valid_until for action in action_tuple),
+        )
 
     def _read_cache(
         self,
@@ -70,7 +105,7 @@ class ModelRiskService:
     ) -> list[RiskAction] | None:
         try:
             lines = self.cache_path.read_text(encoding="utf-8").splitlines()
-        except (FileNotFoundError, OSError):
+        except (FileNotFoundError, OSError, UnicodeError):
             return None
         for line in reversed(lines):
             try:

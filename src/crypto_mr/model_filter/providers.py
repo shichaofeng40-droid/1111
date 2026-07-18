@@ -1,6 +1,7 @@
 import json
 import os
 from typing import Protocol
+from urllib.parse import unquote_plus, urlsplit
 
 import httpx
 
@@ -15,6 +16,18 @@ PUBLIC_EVENT_FIELDS = (
     "published_at",
     "symbols",
     "url",
+)
+MAX_PUBLIC_EVENT_TEXT_LENGTH = 4_000
+MAX_PUBLIC_EVENT_SYMBOLS = 100
+MAX_PUBLIC_EVENT_SYMBOL_LENGTH = 64
+SENSITIVE_URL_TERMS = (
+    "key",
+    "token",
+    "secret",
+    "signature",
+    "auth",
+    "password",
+    "credential",
 )
 SYSTEM_PROMPT = (
     "Classify only the supplied public events as risk reductions for existing "
@@ -88,6 +101,7 @@ class OpenAICompatibleProvider:
         self,
         events: list[dict[str, object]],
     ) -> list[dict[str, object]]:
+        sanitized_events = public_events(events)
         headers = {"Content-Type": "application/json"}
         if self.api_key_env is not None:
             headers["Authorization"] = f"Bearer {os.environ[self.api_key_env]}"
@@ -98,7 +112,7 @@ class OpenAICompatibleProvider:
                 {
                     "role": "user",
                     "content": json.dumps(
-                        {"events": public_events(events)},
+                        {"events": sanitized_events},
                         ensure_ascii=True,
                         separators=(",", ":"),
                     ),
@@ -164,16 +178,80 @@ class OpenAICompatibleProvider:
 def public_events(
     events: list[dict[str, object]],
 ) -> list[dict[str, object]]:
-    if not isinstance(events, list):
+    if type(events) is not list:
         raise TypeError("events must be a list")
-    sanitized = []
+    sanitized: list[dict[str, object]] = []
     for event in events:
-        if not isinstance(event, dict):
+        if type(event) is not dict:
             raise TypeError("each event must be an object")
-        sanitized.append(
-            {field: event[field] for field in PUBLIC_EVENT_FIELDS if field in event}
-        )
+        sanitized_event: dict[str, object] = {}
+        for field in PUBLIC_EVENT_FIELDS:
+            if field not in event:
+                continue
+            value = event[field]
+            if field == "symbols":
+                sanitized_event[field] = _public_symbols(value)
+            elif field == "url":
+                sanitized_event[field] = _public_url(value)
+            else:
+                sanitized_event[field] = _public_text(field, value)
+        sanitized.append(sanitized_event)
     return sanitized
+
+
+def _public_text(field: str, value: object) -> str:
+    if type(value) is not str:
+        raise TypeError(f"{field} must be a plain string")
+    if not value or len(value) > MAX_PUBLIC_EVENT_TEXT_LENGTH:
+        raise ValueError(f"{field} must be a non-empty bounded string")
+    return value
+
+
+def _public_symbols(value: object) -> list[str]:
+    if type(value) is not list:
+        raise TypeError("symbols must be a list")
+    if len(value) > MAX_PUBLIC_EVENT_SYMBOLS:
+        raise ValueError("symbols exceeds the maximum item count")
+    symbols: list[str] = []
+    for symbol in value:
+        if type(symbol) is not str:
+            raise TypeError("symbols must contain only plain strings")
+        if not symbol or len(symbol) > MAX_PUBLIC_EVENT_SYMBOL_LENGTH:
+            raise ValueError("symbol must be a non-empty bounded string")
+        symbols.append(symbol)
+    return symbols
+
+
+def _public_url(value: object) -> str:
+    url = _public_text("url", value)
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise ValueError("url must be a valid HTTP URL") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("url must use HTTP or HTTPS")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("url must not include userinfo")
+    if _has_sensitive_url_component(parsed.query) or _has_sensitive_url_component(
+        parsed.fragment
+    ):
+        raise ValueError("url must not include credentials")
+    return url
+
+
+def _has_sensitive_url_component(component: str) -> bool:
+    for pair in component.split("&"):
+        name, separator, value = pair.partition("=")
+        if _contains_sensitive_term(name) or (
+            bool(separator) and _contains_sensitive_term(value)
+        ):
+            return True
+    return False
+
+
+def _contains_sensitive_term(value: str) -> bool:
+    decoded = unquote_plus(value).casefold()
+    return any(term in decoded for term in SENSITIVE_URL_TERMS)
 
 
 class DeepSeekReviewProvider:
