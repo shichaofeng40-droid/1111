@@ -258,17 +258,48 @@ def update_position_intents(
 def _finite_weights(weights: pd.Series) -> pd.Series:
     if not isinstance(weights, pd.Series):
         return pd.Series(dtype=float)
+    zeroed = pd.Series(0.0, index=weights.index, dtype=float)
+    if weights.index.has_duplicates:
+        return zeroed
     numeric = pd.to_numeric(weights, errors="coerce")
-    return numeric.where(np.isfinite(numeric), 0.0).astype(float)
+    try:
+        values = numeric.to_numpy(dtype=float)
+    except (TypeError, ValueError):
+        return zeroed
+    if not np.isfinite(values).all():
+        return zeroed
+    return numeric.astype(float)
 
 
-def apply_event_actions(weights: pd.Series, actions: Mapping[str, Any]) -> pd.Series:
+def _limit_net_exposure(weights: pd.Series, max_net_exposure: float) -> pd.Series:
+    """Reduce only the heavier side until the absolute net exposure is capped."""
+    limited = _finite_weights(weights)
+    exposure_limit = _finite_float(max_net_exposure)
+    if exposure_limit is None or exposure_limit < 0.0:
+        return pd.Series(0.0, index=limited.index, dtype=float)
+
+    long_total = float(limited[limited > 0.0].sum())
+    short_total = float(-limited[limited < 0.0].sum())
+    if long_total - short_total > exposure_limit and long_total > 0.0:
+        limited.loc[limited > 0.0] *= (short_total + exposure_limit) / long_total
+    elif short_total - long_total > exposure_limit and short_total > 0.0:
+        limited.loc[limited < 0.0] *= (long_total + exposure_limit) / short_total
+    return limited
+
+
+def apply_event_actions(
+    weights: pd.Series,
+    actions: Mapping[str, Any],
+    max_net_exposure: float = 0.10,
+) -> pd.Series:
     """Apply validated risk reductions without changing direction or increasing risk."""
     adjusted = _finite_weights(weights)
     if not isinstance(actions, Mapping):
-        return adjusted
+        return _limit_net_exposure(adjusted, max_net_exposure)
     for symbol, action in actions.items():
-        if symbol not in adjusted.index:
+        if not isinstance(symbol, str) or not symbol or symbol not in adjusted.index:
+            continue
+        if not isinstance(action, str):
             continue
         if action == "reduce_long" and adjusted[symbol] > 0.0:
             adjusted.loc[symbol] *= 0.5
@@ -276,4 +307,4 @@ def apply_event_actions(weights: pd.Series, actions: Mapping[str, Any]) -> pd.Se
             adjusted.loc[symbol] *= 0.5
         elif action == "block_new":
             adjusted.loc[symbol] = 0.0
-    return adjusted
+    return _limit_net_exposure(adjusted, max_net_exposure)

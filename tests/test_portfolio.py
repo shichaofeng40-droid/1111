@@ -127,6 +127,46 @@ def test_funding_reduction_starts_above_configured_threshold() -> None:
     assert weights["BTCUSDT"] == pytest.approx(weights["ETHUSDT"])
 
 
+@pytest.mark.parametrize(
+    ("funding_bps", "expected_weight"),
+    [
+        (2.0, 0.15),
+        (2.01, 0.075),
+        (5.0, 0.075),
+        (5.01, 0.0),
+    ],
+)
+def test_positive_funding_applies_strict_boundaries_to_longs(
+    funding_bps: float, expected_weight: float
+) -> None:
+    funding = pd.Series(0.0, index=SYMBOLS)
+    funding["BTCUSDT"] = funding_bps
+
+    weights = build(funding_bps=funding)
+
+    assert weights["BTCUSDT"] == pytest.approx(expected_weight)
+
+
+@pytest.mark.parametrize(
+    ("funding_bps", "expected_weight"),
+    [
+        (-2.0, -0.15),
+        (-2.01, -0.075),
+        (-5.0, -0.075),
+        (-5.01, 0.0),
+    ],
+)
+def test_negative_funding_applies_strict_boundaries_to_shorts(
+    funding_bps: float, expected_weight: float
+) -> None:
+    funding = pd.Series(0.0, index=SYMBOLS)
+    funding["DOGEUSDT"] = funding_bps
+
+    weights = build(funding_bps=funding)
+
+    assert weights["DOGEUSDT"] == pytest.approx(expected_weight)
+
+
 def test_funding_and_trend_reductions_shrink_only_affected_long() -> None:
     funding = pd.Series(0.0, index=SYMBOLS)
     funding["BTCUSDT"] = 3.0
@@ -364,7 +404,7 @@ def test_event_actions_can_only_reduce_the_matching_side_or_block() -> None:
             "XRPUSDT": 0.10,
             "LINKUSDT": -0.10,
             "SUIUSDT": 0.10,
-            "DOGEUSDT": np.inf,
+            "DOGEUSDT": 0.10,
         }
     )
     actions = {
@@ -384,4 +424,56 @@ def test_event_actions_can_only_reduce_the_matching_side_or_block() -> None:
     assert adjusted["LINKUSDT"] == pytest.approx(-0.10)
     assert adjusted["SUIUSDT"] == pytest.approx(0.10)
     assert adjusted["DOGEUSDT"] == 0.0
-    assert adjusted.abs().le(weights.abs().replace(np.inf, 0.0)).all()
+    assert adjusted.abs().le(weights.abs()).all()
+
+
+def test_event_actions_rebalance_after_blocking_a_long_without_amplifying_others() -> None:
+    weights = pd.Series({"BTCUSDT": 0.15, "ETHUSDT": 0.15, "XRPUSDT": -0.15, "LINKUSDT": -0.15})
+
+    adjusted = apply_event_actions(weights, {"BTCUSDT": "block_new"})
+
+    assert abs(adjusted.sum()) <= 0.10
+    assert adjusted["BTCUSDT"] == 0.0
+    assert adjusted.abs().le(weights.abs()).all()
+    assert (adjusted * weights).ge(0.0).all()
+
+
+def test_event_actions_accept_a_custom_net_exposure_limit() -> None:
+    weights = pd.Series({"BTCUSDT": 0.15, "ETHUSDT": -0.15, "XRPUSDT": -0.15})
+
+    adjusted = apply_event_actions(
+        weights,
+        {"BTCUSDT": "block_new"},
+        max_net_exposure=0.03,
+    )
+
+    assert abs(adjusted.sum()) <= 0.03
+    assert adjusted.abs().le(weights.abs()).all()
+
+
+@pytest.mark.parametrize("action", [pd.NA, None, 1, "increase_long", "reduce_long"])
+def test_event_actions_ignore_invalid_or_nonmatching_actions(action: object) -> None:
+    weights = pd.Series({"BTCUSDT": -0.05, "ETHUSDT": 0.05})
+
+    adjusted = apply_event_actions(
+        weights,
+        {"BTCUSDT": action, None: "block_new", "MISSINGUSDT": "block_new"},
+    )
+
+    pd.testing.assert_series_equal(adjusted, weights)
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        pd.Series([0.05, -0.05], index=["BTCUSDT", "BTCUSDT"]),
+        pd.Series({"BTCUSDT": np.nan, "ETHUSDT": -0.05}),
+        pd.Series({"BTCUSDT": np.inf, "ETHUSDT": -0.05}),
+    ],
+)
+def test_event_actions_return_all_zero_for_ambiguous_or_nonfinite_weights(
+    weights: pd.Series,
+) -> None:
+    adjusted = apply_event_actions(weights, {"BTCUSDT": "neutral"})
+
+    assert adjusted.eq(0.0).all()

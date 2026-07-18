@@ -56,3 +56,34 @@ After validating the reciprocal before sizing, the focused test passed.
 A repository-wide format check also identified six pre-existing Task 2-4 files
 that Ruff would reformat. They were left unchanged because they are outside
 Task 5; the repository-wide Ruff lint check still passes.
+
+## Repair Record
+
+`apply_event_actions` now runs a second net-exposure guard after every event
+pass. It defaults to `0.10` and accepts an explicit `max_net_exposure` value.
+The guard only shrinks the heavier side, preserves signs, and never increases
+the absolute value of a remaining weight.
+
+Event action parsing now ignores `pd.NA`, `None`, numbers, unknown commands,
+and absent or unknown symbols without raising. Duplicate weight indexes or any
+NaN/infinite weight conservatively return an all-zero series. Funding coverage
+now explicitly proves the fixed strict boundaries for positive-rate longs and
+negative-rate shorts: 2 bps is unchanged, (2, 5] bps is halved, and values
+above 5 bps are blocked.
+
+### Repair TDD Record
+
+Python 3.12.13 from `.venv` was used. The RED run of
+`.venv/bin/python -m pytest tests/test_portfolio.py -v` exposed the missing
+post-action net cap and the ambiguous truth-value failure caused by `pd.NA`
+action values. The GREEN run after the minimal portfolio-only fix passed all
+35 portfolio tests.
+
+### Repair Final Verification
+
+- `.venv/bin/python -m pytest tests/test_portfolio.py -q`: 35 passed
+- `.venv/bin/python -m pytest -q`: 98 passed
+- `.venv/bin/python -m ruff check .`: passed
+- `.venv/bin/python -m ruff format --check src/crypto_mr/portfolio.py
+  tests/test_portfolio.py`: passed
+- `git diff --check`: passed
