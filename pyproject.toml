@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "crypto-mr"
+version = "0.1.0"
+description = "Cost-aware Binance perpetual mean reversion research"
+requires-python = ">=3.12"
+dependencies = [
+  "httpx>=0.27,<1",
+  "numpy>=2,<3",
+  "pandas>=2.2,<3",
+  "pydantic>=2.8,<3",
+  "pyarrow>=17,<20",
+  "PyYAML>=6,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8,<9",
+  "ruff>=0.6,<1",
+]
+
+[project.scripts]
+crypto-mr = "crypto_mr.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/crypto_mr"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

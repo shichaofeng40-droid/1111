@@ -27,3 +27,6 @@ reports/
 
 # Local worktrees
 .worktrees/
+
+# Superpowers task ledger
+.superpowers/
