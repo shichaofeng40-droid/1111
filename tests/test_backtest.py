@@ -1,4 +1,6 @@
+from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -419,9 +421,9 @@ def test_weekly_universe_rebuild_receives_only_visible_history(
     monkeypatch: pytest.MonkeyPatch,
     app_config: AppConfig,
 ) -> None:
-    index = pd.date_range("2026-01-05", periods=169, freq="h", tz="UTC")
+    index = pd.date_range("2026-01-04", periods=193, freq="h", tz="UTC")
     data = compact_market_data(index)
-    data.quote_volume.loc[index[1] :, :] = 1_000_000_000_000.0
+    data.quote_volume.loc[index[24] :, :] = 1_000_000_000_000.0
     zero = pd.Series(0.0, index=SYMBOLS)
     force_targets(monkeypatch, [zero] * len(index))
     calls: list[tuple[pd.Timestamp, pd.Timestamp, pd.DataFrame]] = []
@@ -451,9 +453,10 @@ def test_weekly_universe_rebuild_receives_only_visible_history(
 
     backtest.run_backtest(data, app_config)
 
-    assert [call[0] for call in calls] == [index[0], index[168]]
-    assert all(history_end <= as_of for as_of, history_end, _ in calls)
-    assert calls[0][2].loc["BTCUSDT", "median_quote_volume"] == pytest.approx(100_000_000.0)
+    assert [call[0] for call in calls] == [index[24], index[192]]
+    assert [call[1] for call in calls] == [index[23], index[191]]
+    assert all(history_end < as_of for as_of, history_end, _ in calls)
+    assert calls[0][2].loc["BTCUSDT", "median_quote_volume"] == pytest.approx(2_400_000_000.0)
 
 
 def test_identical_inputs_produce_identical_audit_ledgers(
@@ -501,3 +504,311 @@ def test_identical_inputs_produce_identical_audit_ledgers(
     pd.testing.assert_frame_equal(first.funding, second.funding)
     pd.testing.assert_frame_equal(first.universe, second.universe)
     assert not first.trades.empty
+
+
+def test_target_and_account_ledgers_reconcile_at_every_close(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=3, freq="h", tz="UTC")
+    data = compact_market_data(
+        index,
+        btc_open=[100.0, 110.0, 120.0],
+        btc_close=[105.0, 115.0, 125.0],
+    )
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target, target, target])
+
+    result = backtest.run_backtest(data, app_config)
+
+    assert result.target_weights.loc[index[0], "BTCUSDT"] == pytest.approx(0.10)
+    assert result.quantities.loc[index[0], "BTCUSDT"] == 0.0
+    assert result.quantities.loc[index[1], "BTCUSDT"] > 0.0
+    for timestamp in index:
+        position_value = result.quantities.loc[timestamp] * data.close.loc[timestamp]
+        assert result.equity.loc[timestamp] == pytest.approx(
+            result.cash.loc[timestamp] + position_value.sum()
+        )
+        pd.testing.assert_series_equal(
+            result.weights.loc[timestamp],
+            (position_value / result.equity.loc[timestamp]).rename(timestamp),
+            check_names=False,
+        )
+
+
+def test_flat_candidate_with_invalid_open_is_rejected_without_later_fill(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=3, freq="h", tz="UTC")
+    data = compact_market_data(index)
+    data.open.loc[index[1], "BTCUSDT"] = np.nan
+    data.high.loc[index[1], "BTCUSDT"] = np.nan
+    data.low.loc[index[1], "BTCUSDT"] = np.nan
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target, target, target])
+
+    result = backtest.run_backtest(data, app_config)
+
+    assert result.trades.empty
+    rejection = result.rejected_orders.iloc[0]
+    assert rejection["timestamp"] == index[1]
+    assert rejection["symbol"] == "BTCUSDT"
+    assert rejection["reason"] == "invalid_open_price"
+    assert result.status == "completed"
+    assert not result.bankrupt
+
+
+def test_held_position_with_missing_close_terminates_without_hidden_quantity(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=4, freq="h", tz="UTC")
+    data = compact_market_data(index)
+    data.close.loc[index[1], "BTCUSDT"] = np.nan
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target, target, target, target])
+
+    result = backtest.run_backtest(data, app_config)
+
+    assert result.bankrupt
+    assert result.status == "bankrupt"
+    assert result.termination_timestamp == index[1].to_pydatetime()
+    assert result.termination_reason == "held_position_missing_close"
+    assert result.equity.loc[index[1] :].eq(0.0).all()
+    assert result.cash.loc[index[1] :].eq(0.0).all()
+    assert result.quantities.loc[index[1] :].eq(0.0).all(axis=None)
+    assert result.weights.loc[index[1] :].eq(0.0).all(axis=None)
+    terminated_universe = result.universe[result.universe["timestamp"] >= index[1]]
+    assert not terminated_universe["allow_new_entries"].any()
+    assert len(result.trades) == 1
+    assert result.account_events["reason"].eq("held_position_missing_close").any()
+
+
+def test_held_position_with_missing_open_terminates_instead_of_freezing_value(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=4, freq="h", tz="UTC")
+    data = compact_market_data(index)
+    data.open.loc[index[2], "BTCUSDT"] = np.nan
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target, target, target, target])
+
+    result = backtest.run_backtest(data, app_config)
+
+    assert result.bankrupt
+    assert result.termination_timestamp == index[2].to_pydatetime()
+    assert result.termination_reason == "held_position_missing_open"
+    assert result.equity.loc[index[2] :].eq(0.0).all()
+    assert result.quantities.loc[index[2] :].eq(0.0).all(axis=None)
+    assert result.trades["timestamp"].max() == index[1]
+
+
+def test_intrabar_equity_exhaustion_terminates_and_cannot_revive(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=4, freq="h", tz="UTC")
+    data = compact_market_data(index)
+    data.low.loc[index[1], "BTCUSDT"] = 0.01
+    data.open.loc[index[2] :, "BTCUSDT"] = 1_000.0
+    data.close.loc[index[2] :, "BTCUSDT"] = 1_000.0
+    data.high.loc[index[2] :, "BTCUSDT"] = 1_001.0
+    data.low.loc[index[2] :, "BTCUSDT"] = 999.0
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 2.0
+    force_targets(monkeypatch, [target, target, target, target])
+
+    result = backtest.run_backtest(data, app_config)
+
+    assert result.bankrupt
+    assert result.termination_timestamp == index[1].to_pydatetime()
+    assert result.termination_reason == "non_positive_intrabar_equity"
+    assert result.equity.loc[index[1] :].eq(0.0).all()
+    assert result.quantities.loc[index[1] :].eq(0.0).all(axis=None)
+    assert result.trades["timestamp"].max() == index[1]
+
+
+def test_non_positive_open_equity_terminates_before_rebalance(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=4, freq="h", tz="UTC")
+    data = compact_market_data(
+        index,
+        btc_open=[100.0, 100.0, 1.0, 1_000.0],
+        btc_close=[100.0, 100.0, 1.0, 1_000.0],
+    )
+    data.high.loc[index[1], "BTCUSDT"] = 100.1
+    data.low.loc[index[1], "BTCUSDT"] = 99.9
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 2.0
+    force_targets(monkeypatch, [target, target, target, target])
+
+    result = backtest.run_backtest(data, app_config)
+
+    assert result.bankrupt
+    assert result.termination_timestamp == index[2].to_pydatetime()
+    assert result.termination_reason == "non_positive_open_equity"
+    assert result.equity.loc[index[2] :].eq(0.0).all()
+    assert result.trades["timestamp"].max() == index[1]
+
+
+def test_removed_symbol_is_closed_at_the_next_open(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=171, freq="h", tz="UTC")
+    data = compact_market_data(index)
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target] * len(index))
+
+    def scheduled_snapshot(
+        timestamp: pd.Timestamp,
+        visible_close: pd.DataFrame,
+        visible_volume: pd.DataFrame,
+        symbols: pd.Index,
+        cfg: AppConfig,
+    ) -> UniverseSnapshot:
+        del visible_close, visible_volume, symbols, cfg
+        active = SYMBOLS[:7] if timestamp == index[0] else SYMBOLS[1:7]
+        return UniverseSnapshot(
+            timestamp=timestamp.to_pydatetime(),
+            reference=SYMBOLS,
+            active=active,
+            allow_new_entries=True,
+        )
+
+    monkeypatch.setattr(backtest, "_rebuild_universe", scheduled_snapshot)
+    monkeypatch.setattr(
+        backtest,
+        "update_position_intents",
+        lambda z, current_sides, holding_hours, cfg, universe=None: {
+            symbol: (
+                "long"
+                if symbol == "BTCUSDT" and universe is not None and symbol in universe.active
+                else "flat"
+            )
+            for symbol in z.index
+        },
+    )
+
+    result = backtest.run_backtest(data, app_config)
+
+    closing_trade = result.trades[result.trades["timestamp"] == index[169]].iloc[0]
+    assert closing_trade["symbol"] == "BTCUSDT"
+    assert closing_trade["quantity"] < 0.0
+    assert result.target_weights.loc[index[168], "BTCUSDT"] == 0.0
+    assert result.quantities.loc[index[169], "BTCUSDT"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("event", "reason"),
+    [
+        ({"title": "missing"}, "missing_published_at"),
+        ({"title": "invalid", "published_at": "not-a-date"}, "invalid_published_at"),
+        (
+            {"title": "naive", "published_at": "2026-01-05T00:00:00"},
+            "naive_published_at",
+        ),
+        (
+            {"title": "future", "published_at": "2026-01-05T01:00:00Z"},
+            "published_after_as_of",
+        ),
+    ],
+)
+def test_mapping_events_use_the_same_as_of_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+    event: dict[str, object],
+    reason: str,
+) -> None:
+    class BlockingModelService:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def evaluate(self, *args: object, **kwargs: object) -> list[SimpleNamespace]:
+            self.calls += 1
+            return [SimpleNamespace(symbol="BTCUSDT", action="block_new")]
+
+    index = pd.date_range("2026-01-05", periods=2, freq="h", tz="UTC")
+    data = compact_market_data(index)
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target, target])
+    service = BlockingModelService()
+
+    result = backtest.run_backtest(
+        data,
+        app_config,
+        events={index[0]: [event]},
+        model_service=service,
+    )
+
+    assert service.calls == 0
+    assert len(result.trades) == 1
+    assert result.event_audit.iloc[0]["status"] == "rejected"
+    assert result.event_audit.iloc[0]["reason"] == reason
+
+
+def test_model_response_is_recorded_and_deterministic(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    class FixedModelService:
+        def evaluate(
+            self,
+            events: list[dict[str, object]],
+            candidates: dict[str, str],
+            as_of: object,
+        ) -> list[SimpleNamespace]:
+            return [
+                SimpleNamespace(
+                    symbol="BTCUSDT",
+                    action="reduce_long",
+                    event_type="exchange",
+                    severity="high",
+                    confidence=0.9,
+                    valid_until=pd.Timestamp(as_of).to_pydatetime() + timedelta(hours=4),
+                    reason="scheduled maintenance",
+                )
+            ]
+
+    index = pd.date_range("2026-01-05", periods=2, freq="h", tz="UTC")
+    data = compact_market_data(index)
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target, target])
+    events = [
+        {
+            "published_at": index[0],
+            "title": "Maintenance",
+            "symbols": ["BTCUSDT"],
+        }
+    ]
+
+    first = backtest.run_backtest(
+        data,
+        app_config,
+        events=events,
+        model_service=FixedModelService(),
+    )
+    force_targets(monkeypatch, [target, target])
+    second = backtest.run_backtest(
+        data,
+        app_config,
+        events=events,
+        model_service=FixedModelService(),
+    )
+
+    assert first.target_weights.loc[index[0], "BTCUSDT"] == pytest.approx(0.05)
+    assert first.model_actions.iloc[0]["action"] == "reduce_long"
+    pd.testing.assert_frame_equal(first.target_weights, second.target_weights)
+    pd.testing.assert_frame_equal(first.model_actions, second.model_actions)
+    pd.testing.assert_frame_equal(first.trades, second.trades)

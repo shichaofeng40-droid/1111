@@ -39,3 +39,14 @@ class BacktestResult:
     trades: pd.DataFrame
     funding: pd.DataFrame
     universe: pd.DataFrame
+    cash: pd.Series
+    quantities: pd.DataFrame
+    target_weights: pd.DataFrame
+    rejected_orders: pd.DataFrame
+    model_actions: pd.DataFrame
+    event_audit: pd.DataFrame
+    account_events: pd.DataFrame
+    status: str
+    bankrupt: bool
+    termination_reason: str | None
+    termination_timestamp: datetime | None
