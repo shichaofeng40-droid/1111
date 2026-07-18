@@ -8,7 +8,12 @@ import pandas as pd
 import pytest
 
 import crypto_mr.backtest as backtest
-from crypto_mr.backtest import execute_rebalance, funding_cashflow
+from crypto_mr.backtest import (
+    BacktestOptions,
+    StrategyVariant,
+    execute_rebalance,
+    funding_cashflow,
+)
 from crypto_mr.config import AppConfig, ModelConfig, load_config
 from crypto_mr.event_schedule import prepare_event_schedule
 from crypto_mr.execution import ExecutionConstraints, execute_rebalance_audited
@@ -500,6 +505,200 @@ def test_empty_events_never_call_model(
     )
 
     assert result.trades.empty
+
+
+def test_mean_reversion_ablation_uses_residual_with_unity_trend_and_model_off(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=4, freq="h", tz="UTC")
+    data = compact_market_data(index)
+    residual_calls: list[tuple[str, ...]] = []
+    risk_calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        backtest,
+        "_rebuild_universe",
+        lambda timestamp, *args: UniverseSnapshot(
+            timestamp=timestamp.to_pydatetime(),
+            reference=SYMBOLS,
+            active=SYMBOLS[:7],
+            allow_new_entries=True,
+        ),
+    )
+
+    def residual(
+        close: pd.DataFrame,
+        reference: tuple[str, ...],
+        cfg: object,
+    ) -> pd.DataFrame:
+        del cfg
+        residual_calls.append(reference)
+        values = pd.DataFrame(0.0, index=close.index, columns=close.columns)
+        values.loc[:, list(SYMBOLS[:3])] = -3.0
+        values.loc[:, list(SYMBOLS[3:6])] = 3.0
+        return values
+
+    monkeypatch.setattr(backtest, "residual_zscore", residual)
+    monkeypatch.setattr(
+        backtest,
+        "trend_scale",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("MR ablation must not call trend_scale")
+        ),
+    )
+    monkeypatch.setattr(
+        backtest,
+        "market_stress",
+        lambda close, cfg: pd.Series(1.0, index=close.index),
+    )
+
+    def risk_builder(**kwargs: object) -> pd.Series:
+        risk_calls.append(kwargs)
+        pd.testing.assert_series_equal(
+            kwargs["long_scale"],
+            pd.Series(1.0, index=SYMBOLS),
+            check_names=False,
+        )
+        pd.testing.assert_series_equal(
+            kwargs["short_scale"],
+            pd.Series(1.0, index=SYMBOLS),
+            check_names=False,
+        )
+        target = pd.Series(0.0, index=SYMBOLS)
+        target.loc[list(SYMBOLS[:3])] = 0.10
+        target.loc[list(SYMBOLS[3:6])] = -0.10
+        return target
+
+    monkeypatch.setattr(backtest, "build_target_weights", risk_builder)
+
+    class FailingModelService:
+        def evaluate(self, *args: object, **kwargs: object) -> object:
+            raise AssertionError("ablation baselines must not call a model")
+
+    result = backtest.run_backtest(
+        data,
+        app_config,
+        events=[model_action(as_of=index[0])],
+        model_service=FailingModelService(),
+        options=BacktestOptions(
+            variant=StrategyVariant.MEAN_REVERSION_WITHOUT_TREND_FILTER,
+            model_filter_enabled=False,
+        ),
+    )
+
+    assert residual_calls
+    assert risk_calls
+    assert result.metadata["strategy_variant"] == (
+        StrategyVariant.MEAN_REVERSION_WITHOUT_TREND_FILTER.value
+    )
+    assert result.metadata["model_filter_enabled"] is False
+    assert result.model_actions.empty
+    assert result.model_audit.empty
+    assert result.universe["active"].map(lambda active: active == SYMBOLS[:7]).all()
+    assert not result.trades.empty
+    assert result.trades["fee"].sum() > 0.0
+    assert result.trades["slippage"].sum() > 0.0
+
+
+def test_trend_only_ablation_skips_residual_and_reuses_universe_risk_path(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=4, freq="h", tz="UTC")
+    data = compact_market_data(index)
+    rebuild_calls: list[pd.Timestamp] = []
+    trend_calls = 0
+    trend_intent_calls = 0
+    risk_calls: list[dict[str, object]] = []
+
+    def rebuild(timestamp: pd.Timestamp, *args: object) -> UniverseSnapshot:
+        rebuild_calls.append(timestamp)
+        return UniverseSnapshot(
+            timestamp=timestamp.to_pydatetime(),
+            reference=SYMBOLS,
+            active=SYMBOLS[:7],
+            allow_new_entries=True,
+        )
+
+    monkeypatch.setattr(backtest, "_rebuild_universe", rebuild)
+    monkeypatch.setattr(
+        backtest,
+        "residual_zscore",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("trend-only must not call residual_zscore")
+        ),
+    )
+    monkeypatch.setattr(
+        backtest,
+        "trend_scale",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("trend-only direction must not call trend_scale")
+        ),
+    )
+    monkeypatch.setattr(
+        backtest,
+        "market_stress",
+        lambda close, cfg: pd.Series(1.0, index=close.index),
+    )
+
+    def trend_score(close: pd.DataFrame, cfg: object) -> pd.DataFrame:
+        nonlocal trend_calls
+        del cfg
+        trend_calls += 1
+        values = pd.DataFrame(0.0, index=close.index, columns=close.columns)
+        values.loc[:, list(SYMBOLS[:3])] = -0.01
+        values.loc[:, list(SYMBOLS[3:6])] = 0.01
+        return values
+
+    monkeypatch.setattr(backtest, "trend_direction_score", trend_score)
+    original_trend_intents = backtest.update_trend_intents
+
+    def trend_intents(*args: object, **kwargs: object) -> dict[str, str]:
+        nonlocal trend_intent_calls
+        trend_intent_calls += 1
+        return original_trend_intents(*args, **kwargs)
+
+    monkeypatch.setattr(backtest, "update_trend_intents", trend_intents)
+    monkeypatch.setattr(
+        backtest,
+        "update_position_intents",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("trend-only must use trend intents")
+        ),
+    )
+
+    def risk_builder(**kwargs: object) -> pd.Series:
+        risk_calls.append(kwargs)
+        assert isinstance(kwargs["annualized_vol"], pd.Series)
+        assert isinstance(kwargs["funding_bps"], pd.Series)
+        assert isinstance(kwargs["jump_blocked"], pd.Series)
+        assert kwargs["universe"].active == SYMBOLS[:7]
+        return pd.Series(0.0, index=SYMBOLS)
+
+    monkeypatch.setattr(backtest, "build_target_weights", risk_builder)
+
+    result = backtest.run_backtest(
+        data,
+        app_config,
+        events=[model_action(as_of=index[0])],
+        model_service=object(),
+        options=BacktestOptions(
+            variant=StrategyVariant.TREND_FILTER_WITHOUT_MEAN_REVERSION,
+            model_filter_enabled=False,
+        ),
+    )
+
+    assert rebuild_calls == [index[0]]
+    assert trend_calls == 1
+    assert trend_intent_calls == len(index)
+    assert risk_calls
+    assert result.metadata["strategy_variant"] == (
+        StrategyVariant.TREND_FILTER_WITHOUT_MEAN_REVERSION.value
+    )
+    assert result.metadata["model_filter_enabled"] is False
+    assert result.model_actions.empty
+    assert result.model_audit.empty
 
 
 def test_weekly_universe_rebuild_receives_only_visible_history(

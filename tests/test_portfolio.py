@@ -11,6 +11,7 @@ from crypto_mr.portfolio import (
     build_target_weights,
     rebalance_neutral,
     update_position_intents,
+    update_trend_intents,
 )
 from crypto_mr.types import UniverseSnapshot
 
@@ -394,6 +395,53 @@ def test_position_intents_do_not_open_when_universe_is_paused() -> None:
     )
 
     assert intents == {"NEW_LONG": "flat", "NEW_SHORT": "flat"}
+
+
+def test_trend_intents_use_cross_exit_max_holding_and_universe_rules() -> None:
+    score = pd.Series(
+        {
+            "LONG_CROSS": 0.01,
+            "SHORT_CROSS": -0.01,
+            "TIME_EXIT": -0.02,
+            "REMOVED": -0.02,
+            "KEEP_LONG": -0.02,
+            "NEW_LONG": -0.03,
+            "NEW_SHORT": 0.03,
+            "ZERO": 0.0,
+        }
+    )
+    current_sides = {
+        "LONG_CROSS": "long",
+        "SHORT_CROSS": "short",
+        "TIME_EXIT": "long",
+        "REMOVED": "long",
+        "KEEP_LONG": "long",
+        "NEW_LONG": "flat",
+        "NEW_SHORT": "flat",
+        "ZERO": "flat",
+    }
+    holding_hours = pd.Series(1.0, index=score.index)
+    holding_hours["TIME_EXIT"] = config().signal.max_holding_hours
+    universe = snapshot(True, active=tuple(symbol for symbol in score.index if symbol != "REMOVED"))
+
+    intents = update_trend_intents(
+        score,
+        current_sides,
+        holding_hours,
+        config(),
+        universe=universe,
+    )
+
+    assert intents == {
+        "LONG_CROSS": "flat",
+        "SHORT_CROSS": "flat",
+        "TIME_EXIT": "flat",
+        "REMOVED": "flat",
+        "KEEP_LONG": "long",
+        "NEW_LONG": "long",
+        "NEW_SHORT": "short",
+        "ZERO": "flat",
+    }
 
 
 def test_event_actions_can_only_reduce_the_matching_side_or_block() -> None:

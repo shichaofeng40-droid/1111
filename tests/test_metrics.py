@@ -11,6 +11,7 @@ from crypto_mr.metrics import (
     compute_metrics,
     max_drawdown,
     sharpe_ratio,
+    slice_backtest_result,
 )
 from crypto_mr.types import BacktestResult, MarketData
 
@@ -145,6 +146,40 @@ def _result_with_episode_ledgers() -> BacktestResult:
     )
 
 
+def _bankruptcy_result(
+    index: pd.DatetimeIndex,
+    termination_position: int,
+) -> BacktestResult:
+    zero = _empty_frame(index)
+    equity = pd.Series(100.0, index=index, name="equity")
+    equity.iloc[termination_position:] = 0.0
+    symbol_pnl = zero.copy()
+    symbol_pnl["BTCUSDT"] = equity.diff().fillna(equity.iloc[0] - 100.0)
+    return BacktestResult(
+        equity=equity,
+        weights=zero.copy(),
+        trades=pd.DataFrame(),
+        funding=pd.DataFrame(),
+        universe=pd.DataFrame(),
+        cash=equity.rename("cash"),
+        quantities=zero.copy(),
+        target_weights=zero.copy(),
+        rejected_orders=pd.DataFrame(),
+        model_actions=pd.DataFrame(),
+        model_audit=pd.DataFrame(),
+        event_audit=pd.DataFrame(),
+        account_events=pd.DataFrame(),
+        status="bankrupt",
+        bankrupt=True,
+        termination_reason="equity_non_positive",
+        termination_timestamp=index[termination_position],
+        pnl=pd.DataFrame(),
+        symbol_pnl=symbol_pnl,
+        market_returns=zero.copy(),
+        metadata={"initial_equity": 100.0},
+    )
+
+
 def _market_data(hours: int = 10) -> MarketData:
     index = pd.date_range("2026-01-01", periods=hours, freq="h", tz="UTC")
     step = np.arange(hours, dtype=float)
@@ -183,6 +218,66 @@ def test_hourly_sharpe_annualizes_with_8760_and_handles_invalid_values() -> None
     expected = returns.mean() / returns.std(ddof=1) * (8760**0.5)
     assert sharpe_ratio(returns) == pytest.approx(expected)
     assert sharpe_ratio(pd.Series([0.0, 0.0, np.nan, np.inf])) == 0.0
+
+
+def test_metrics_report_total_loss_when_bankruptcy_precedes_report_window() -> None:
+    index = pd.date_range("2026-01-01", periods=8, freq="h", tz="UTC")
+    result = _bankruptcy_result(index, termination_position=1)
+
+    sliced = slice_backtest_result(result, index[4], index[7])
+    metrics = compute_metrics(sliced)
+
+    assert sliced.metadata["original_initial_equity"] == 100.0
+    assert sliced.metadata["pre_window_bankruptcy"] is True
+    assert metrics["annual_return"] == -1.0
+    assert metrics["max_drawdown"] == -1.0
+    assert metrics["sharpe"] < 0.0
+    assert metrics["bankrupt"] is True
+
+
+def test_metrics_report_total_loss_when_bankruptcy_occurs_inside_report_window() -> None:
+    index = pd.date_range("2026-01-01", periods=8, freq="h", tz="UTC")
+    result = _bankruptcy_result(index, termination_position=5)
+
+    sliced = slice_backtest_result(result, index[3], index[7])
+    metrics = compute_metrics(sliced)
+
+    assert sliced.metadata["pre_window_bankruptcy"] is False
+    assert metrics["annual_return"] == -1.0
+    assert metrics["max_drawdown"] == -1.0
+    assert metrics["sharpe"] < 0.0
+    assert metrics["bankrupt"] is True
+
+
+def test_normal_negative_return_is_not_reported_as_bankruptcy() -> None:
+    result = _result_with_episode_ledgers()
+    equity = pd.Series(
+        [100.0, 99.999, 99.9975, 99.997],
+        index=result.equity.index,
+        name="equity",
+    )
+    result = replace(
+        result,
+        equity=equity,
+        cash=equity.rename("cash"),
+        symbol_pnl=pd.DataFrame(
+            {
+                "BTCUSDT": [0.0, -0.001, -0.0015, -0.0005],
+                "ETHUSDT": 0.0,
+                "XRPUSDT": 0.0,
+                "DOGEUSDT": 0.0,
+            },
+            index=equity.index,
+        ),
+        pnl=pd.DataFrame(),
+    )
+
+    metrics = compute_metrics(result)
+
+    assert -1.0 < metrics["annual_return"] < 0.0
+    assert -1.0 < metrics["max_drawdown"] < 0.0
+    assert metrics["sharpe"] < 0.0
+    assert metrics["bankrupt"] is False
 
 
 def test_compute_metrics_uses_completed_position_episodes_only() -> None:

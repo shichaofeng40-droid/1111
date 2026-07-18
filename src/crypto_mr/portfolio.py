@@ -255,6 +255,49 @@ def update_position_intents(
     return intents
 
 
+def update_trend_intents(
+    score: pd.Series,
+    current_sides: Mapping[str, str],
+    holding_hours: pd.Series,
+    cfg: AppConfig,
+    universe: UniverseSnapshot | None = None,
+) -> dict[str, str]:
+    """Trade the fast/slow direction and exit when it crosses zero."""
+    known_sides = current_sides if isinstance(current_sides, Mapping) else {}
+    active = set(universe.active) if universe is not None else set(score.index)
+    symbols = set(known_sides).union(active)
+    intents: dict[str, str] = {}
+    for symbol in symbols:
+        current = known_sides.get(symbol, "flat")
+        signal = _finite_float(_series_value(score, symbol))
+        if current not in VALID_SIDES:
+            intents[symbol] = "flat"
+            continue
+        if current in {"long", "short"}:
+            hours = _finite_float(_series_value(holding_hours, symbol))
+            should_exit = (
+                symbol not in active
+                or signal is None
+                or hours is None
+                or hours < 0.0
+                or hours >= cfg.signal.max_holding_hours
+                or (current == "long" and signal >= 0.0)
+                or (current == "short" and signal <= 0.0)
+            )
+            intents[symbol] = "flat" if should_exit else current
+            continue
+
+        if universe is None or not universe.allow_new_entries or symbol not in active:
+            intents[symbol] = "flat"
+        elif signal is not None and signal < 0.0:
+            intents[symbol] = "long"
+        elif signal is not None and signal > 0.0:
+            intents[symbol] = "short"
+        else:
+            intents[symbol] = "flat"
+    return intents
+
+
 def _finite_weights(weights: pd.Series) -> pd.Series:
     if not isinstance(weights, pd.Series):
         return pd.Series(dtype=float)

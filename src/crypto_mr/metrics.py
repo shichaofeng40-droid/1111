@@ -7,6 +7,7 @@ from crypto_mr.types import BacktestResult
 
 
 HOURS_PER_YEAR = 8760
+BANKRUPTCY_SHARPE = -float(np.sqrt(HOURS_PER_YEAR))
 METRIC_KEYS = (
     "annual_return",
     "annual_volatility",
@@ -123,6 +124,10 @@ def compute_metrics(result: BacktestResult) -> dict[str, object]:
     initial_equity = _initial_equity(result)
     annual_return = annualized_return(result.equity, initial_equity=initial_equity)
     drawdown = max_drawdown(result.equity)
+    bankrupt = bool(result.bankrupt)
+    if bankrupt:
+        annual_return = -1.0
+        drawdown = -1.0
     episodes = position_episodes(result)
     completed = [episode for episode in episodes if episode.completed]
     open_episodes = len(episodes) - len(completed)
@@ -173,8 +178,8 @@ def compute_metrics(result: BacktestResult) -> dict[str, object]:
     metrics: dict[str, object] = {
         "annual_return": annual_return,
         "annual_volatility": volatility,
-        "sharpe": sharpe_ratio(returns),
-        "sortino": sortino_ratio(returns),
+        "sharpe": BANKRUPTCY_SHARPE if bankrupt else sharpe_ratio(returns),
+        "sortino": BANKRUPTCY_SHARPE if bankrupt else sortino_ratio(returns),
         "max_drawdown": drawdown,
         "calmar": calmar,
         "turnover": _finite_metric(turnover),
@@ -195,6 +200,7 @@ def compute_metrics(result: BacktestResult) -> dict[str, object]:
         "closed_trades": int(len(completed)),
         "open_episodes": int(open_episodes),
         "pnl_reconciled": _pnl_reconciles(result, initial_equity),
+        "bankrupt": bankrupt,
     }
     return _json_ready(metrics)
 
@@ -253,6 +259,11 @@ def slice_backtest_result(
     start = _utc_timestamp(start)
     end = _utc_timestamp(end)
     index = result.equity.index
+    termination = (
+        _utc_timestamp(pd.Timestamp(result.termination_timestamp))
+        if result.termination_timestamp is not None
+        else None
+    )
     mask = (index >= start) & (index <= end)
     selected = index[mask]
     before = result.equity.loc[index < start]
@@ -272,6 +283,12 @@ def slice_backtest_result(
         "account_events",
         "pnl",
     )
+    original_initial_equity = result.metadata.get(
+        "original_initial_equity",
+        result.metadata.get("initial_equity", 0.0),
+    )
+    pre_window_bankruptcy = termination is not None and termination < start
+    terminated_in_slice = termination is not None and termination <= end
     updates: dict[str, object] = {
         "equity": result.equity.reindex(selected),
         "weights": result.weights.reindex(selected),
@@ -280,16 +297,16 @@ def slice_backtest_result(
         "target_weights": result.target_weights.reindex(selected),
         "symbol_pnl": result.symbol_pnl.reindex(selected),
         "market_returns": result.market_returns.reindex(selected),
-        "metadata": {**result.metadata, "initial_equity": initial_equity},
+        "metadata": {
+            **result.metadata,
+            "initial_equity": initial_equity,
+            "original_initial_equity": original_initial_equity,
+            "pre_window_bankruptcy": pre_window_bankruptcy,
+            "bankruptcy_before_or_in_window": terminated_in_slice,
+        },
     }
     for field in timestamp_fields:
         updates[field] = _slice_timestamp_frame(getattr(result, field), start, end)
-    termination = (
-        _utc_timestamp(pd.Timestamp(result.termination_timestamp))
-        if result.termination_timestamp is not None
-        else None
-    )
-    terminated_in_slice = termination is not None and termination <= end
     updates.update(
         {
             "status": "bankrupt" if terminated_in_slice else "completed",

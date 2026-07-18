@@ -1,8 +1,10 @@
 from collections.abc import Mapping
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
 
+from crypto_mr.backtest import BacktestOptions, StrategyVariant, run_backtest
 from crypto_mr.config import AppConfig
 from crypto_mr.execution import (
     FUNDING_COLUMNS,
@@ -11,8 +13,8 @@ from crypto_mr.execution import (
     process_account_bar,
     trade_rows,
 )
+from crypto_mr.metrics import compute_metrics
 from crypto_mr.result_audit import PNL_COLUMNS, attach_result_audit
-from crypto_mr.signals import residual_zscore
 from crypto_mr.types import BacktestResult, MarketData
 
 
@@ -162,35 +164,43 @@ def run_baselines(
     if primary_result is None:
         raise ValueError("primary_result is required to match random baseline turnover")
     _, index, symbols = _aligned_market_data(market_data)
+    baseline_cfg = cfg.model_copy(update={"model": cfg.model.model_copy(update={"mode": "off"})})
     plans = {
         "equal_weight_buy_hold": _equal_weight_plan(index, symbols),
         "btc_eth_buy_hold": _btc_eth_plan(index, symbols),
-        "mean_reversion_without_trend_filter": _mean_reversion_plan(
-            market_data.close.reindex(index=index, columns=symbols),
-            cfg,
-        ),
-        "trend_filter_without_mean_reversion": _trend_only_plan(
-            market_data.close.reindex(index=index, columns=symbols),
-            cfg,
-        ),
     }
     results: dict[str, BacktestResult] = {}
     for name in BASELINES:
         if name == "random_long_short_same_turnover":
             results[name] = run_random_baseline(
                 market_data,
-                cfg,
+                baseline_cfg,
                 primary_result=primary_result,
                 initial_equity=initial_equity,
             )
             continue
-        baseline_metadata: dict[str, object] = {"baseline": name}
-        results[name] = run_weight_plan(
+        if name in plans:
+            results[name] = run_weight_plan(
+                market_data,
+                baseline_cfg,
+                plans[name],
+                initial_equity=initial_equity,
+                metadata={"baseline": name},
+            )
+            continue
+        variant = StrategyVariant(name)
+        ablation = run_backtest(
             market_data,
-            cfg,
-            plans[name],
+            baseline_cfg,
             initial_equity=initial_equity,
-            metadata=baseline_metadata,
+            options=BacktestOptions(
+                variant=variant,
+                model_filter_enabled=False,
+            ),
+        )
+        results[name] = replace(
+            ablation,
+            metadata={**ablation.metadata, "baseline": name},
         )
     return results
 
@@ -203,8 +213,8 @@ def run_random_baseline(
     initial_equity: float = 10_000.0,
 ) -> BacktestResult:
     _, index, symbols = _aligned_market_data(market_data)
-    plan = _random_turnover_plan(index, symbols, primary_result, cfg)
-    return run_weight_plan(
+    plan, permutation = _random_turnover_plan(index, symbols, primary_result, cfg)
+    result = run_weight_plan(
         market_data,
         cfg,
         plan,
@@ -212,6 +222,25 @@ def run_random_baseline(
         metadata={
             "baseline": "random_long_short_same_turnover",
             "seed": RANDOM_BASELINE_SEED,
+            "symbol_permutation": permutation,
+        },
+    )
+    primary_turnover = float(compute_metrics(primary_result)["turnover"])
+    random_turnover = float(compute_metrics(result)["turnover"])
+    turnover_ratio = (
+        random_turnover / primary_turnover
+        if primary_turnover > 0.0
+        else 1.0
+        if random_turnover == 0.0
+        else float(np.finfo(float).max)
+    )
+    return replace(
+        result,
+        metadata={
+            **result.metadata,
+            "primary_turnover": primary_turnover,
+            "random_turnover": random_turnover,
+            "turnover_ratio": turnover_ratio,
         },
     )
 
@@ -237,153 +266,38 @@ def _random_turnover_plan(
     symbols: pd.Index,
     primary_result: BacktestResult,
     cfg: AppConfig,
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, dict[str, str]]:
     plan = _empty_plan(index, symbols)
-    if primary_result.trades.empty or len(symbols) < 2:
-        return plan
+    if len(symbols) < 2:
+        return plan, {}
     rng = np.random.default_rng(RANDOM_BASELINE_SEED)
-    timestamps = pd.to_datetime(primary_result.trades["timestamp"], utc=True)
-    for execution_time in sorted(timestamps.unique()):
-        location = index.searchsorted(pd.Timestamp(execution_time))
-        if location <= 0 or location >= len(index):
+    destination_symbols = pd.Index(rng.permutation(symbols.to_numpy()), dtype="object")
+    permutation = {
+        str(source): str(destination)
+        for source, destination in zip(symbols, destination_symbols, strict=True)
+    }
+    primary_targets = primary_result.target_weights.copy()
+    if not isinstance(primary_targets.index, pd.DatetimeIndex) or primary_targets.index.tz is None:
+        raise ValueError("primary target weights must use a timezone-aware DatetimeIndex")
+    primary_targets.index = primary_targets.index.tz_convert("UTC")
+    primary_targets = primary_targets.reindex(index=index, columns=symbols)
+    for signal_time, row in primary_targets.iterrows():
+        if row.isna().all():
             continue
-        signal_time = index[location - 1]
-        primary_target = primary_result.target_weights.reindex(index=[signal_time])
-        if not primary_target.empty:
-            values = pd.to_numeric(primary_target.iloc[0], errors="coerce").fillna(0.0)
-            primary_gross = float(values.abs().sum())
-        else:
-            primary_gross = 0.0
-        if primary_gross <= 0.0:
-            primary_gross = float(
-                primary_result.weights.reindex(index=[execution_time])
-                .fillna(0.0)
-                .abs()
-                .sum(axis=1)
-                .iloc[0]
-            )
-        if primary_gross <= 0.0:
-            continue
-        positions_per_side = min(cfg.risk.max_positions_per_side, len(symbols) // 2)
-        if positions_per_side < 1:
-            continue
-        permutation = rng.permutation(symbols.to_numpy())
-        longs = tuple(str(value) for value in permutation[:positions_per_side])
-        shorts = tuple(
-            str(value) for value in permutation[positions_per_side : positions_per_side * 2]
+        values = pd.to_numeric(row, errors="coerce")
+        if values.isna().any() or not np.isfinite(values).all():
+            raise ValueError("primary scheduled target weights must be finite")
+        permuted = pd.Series(
+            values.to_numpy(dtype=float),
+            index=destination_symbols,
+            dtype=float,
         )
-        gross = min(
-            primary_gross,
-            cfg.risk.max_gross_exposure,
-            2.0 * positions_per_side * cfg.risk.max_symbol_weight,
-        )
-        plan.loc[signal_time] = _balanced_weights(
-            symbols,
-            longs,
-            shorts,
-            gross,
-        )
-    return plan
-
-
-def _mean_reversion_plan(close: pd.DataFrame, cfg: AppConfig) -> pd.DataFrame:
-    plan = _empty_plan(close.index, close.columns)
-    zscore = residual_zscore(close, tuple(str(symbol) for symbol in close.columns), cfg.signal)
-    for timestamp, row in zscore.iterrows():
-        clean = pd.to_numeric(row, errors="coerce").dropna()
-        longs = tuple(
-            str(symbol)
-            for symbol in clean[clean <= -cfg.signal.entry_z]
-            .sort_values()
-            .head(cfg.risk.max_positions_per_side)
-            .index
-        )
-        shorts = tuple(
-            str(symbol)
-            for symbol in clean[clean >= cfg.signal.entry_z]
-            .sort_values(ascending=False)
-            .head(cfg.risk.max_positions_per_side)
-            .index
-        )
-        if (
-            len(longs) >= cfg.risk.min_positions_per_side
-            and len(shorts) >= cfg.risk.min_positions_per_side
-        ):
-            plan.loc[timestamp] = _balanced_weights(
-                close.columns,
-                longs,
-                shorts,
-                _baseline_gross(longs, shorts, cfg),
-            )
-        elif clean.notna().any():
-            plan.loc[timestamp] = 0.0
-    return plan
-
-
-def _trend_only_plan(close: pd.DataFrame, cfg: AppConfig) -> pd.DataFrame:
-    plan = _empty_plan(close.index, close.columns)
-    valid = close.where(np.isfinite(close) & (close > 0.0))
-    fast = valid.rolling(
-        cfg.signal.fast_ma_hours,
-        min_periods=cfg.signal.fast_ma_hours,
-    ).mean()
-    slow = valid.rolling(
-        cfg.signal.slow_ma_hours,
-        min_periods=cfg.signal.slow_ma_hours,
-    ).mean()
-    score = fast.div(slow).sub(1.0)
-    for timestamp, row in score.iterrows():
-        clean = pd.to_numeric(row, errors="coerce").dropna()
-        longs = tuple(
-            str(symbol)
-            for symbol in clean[clean > 0.0]
-            .sort_values(ascending=False)
-            .head(cfg.risk.max_positions_per_side)
-            .index
-        )
-        shorts = tuple(
-            str(symbol)
-            for symbol in clean[clean < 0.0]
-            .sort_values()
-            .head(cfg.risk.max_positions_per_side)
-            .index
-        )
-        if (
-            len(longs) >= cfg.risk.min_positions_per_side
-            and len(shorts) >= cfg.risk.min_positions_per_side
-        ):
-            plan.loc[timestamp] = _balanced_weights(
-                close.columns,
-                longs,
-                shorts,
-                _baseline_gross(longs, shorts, cfg),
-            )
-        elif clean.notna().any():
-            plan.loc[timestamp] = 0.0
-    return plan
-
-
-def _baseline_gross(
-    longs: tuple[str, ...],
-    shorts: tuple[str, ...],
-    cfg: AppConfig,
-) -> float:
-    side_capacity = min(len(longs), len(shorts)) * cfg.risk.max_symbol_weight
-    return min(cfg.risk.max_gross_exposure, 2.0 * side_capacity)
-
-
-def _balanced_weights(
-    symbols: pd.Index,
-    longs: tuple[str, ...],
-    shorts: tuple[str, ...],
-    gross: float,
-) -> pd.Series:
-    weights = pd.Series(0.0, index=symbols, dtype=float)
-    if not longs or not shorts or gross <= 0.0:
-        return weights
-    weights.loc[list(longs)] = gross / (2.0 * len(longs))
-    weights.loc[list(shorts)] = -gross / (2.0 * len(shorts))
-    return weights
+        if permuted.abs().max() > cfg.risk.max_symbol_weight + 1e-12:
+            raise ValueError("primary target exceeds max_symbol_weight")
+        if permuted.abs().sum() > cfg.risk.max_gross_exposure + 1e-12:
+            raise ValueError("primary target exceeds max_gross_exposure")
+        plan.loc[signal_time] = permuted.reindex(symbols)
+    return plan, permutation
 
 
 def _empty_plan(index: pd.DatetimeIndex, symbols: pd.Index) -> pd.DataFrame:

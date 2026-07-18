@@ -7,6 +7,7 @@ from crypto_mr.signals import (
     market_stress,
     residual_returns,
     residual_zscore,
+    trend_direction_score,
     trend_scale,
 )
 
@@ -48,6 +49,26 @@ def test_uptrend_reduces_short_scale() -> None:
     scale = trend_scale(close, SignalConfig())
     assert scale.iloc[-1]["BTCUSDT_short"] in {0.0, 0.5}
     assert scale.iloc[-1]["BTCUSDT_long"] == 1.0
+
+
+def test_trend_direction_score_maps_up_to_long_and_down_to_short() -> None:
+    cfg = SignalConfig(fast_ma_hours=2, slow_ma_hours=4)
+    index = pd.date_range("2026-01-01", periods=8, freq="h", tz="UTC")
+    close = pd.DataFrame(
+        {
+            "UPUSDT": np.arange(100.0, 108.0),
+            "DOWNUSDT": np.arange(108.0, 100.0, -1.0),
+            "INVALIDUSDT": [100.0] * 7 + [np.nan],
+        },
+        index=index,
+    )
+
+    score = trend_direction_score(close, cfg)
+
+    assert score.loc[index[-1], "UPUSDT"] < 0.0
+    assert score.loc[index[-1], "DOWNUSDT"] > 0.0
+    assert pd.isna(score.loc[index[-1], "INVALIDUSDT"])
+    assert score.iloc[:3].isna().all().all()
 
 
 def test_market_stress_reduces_exposure_for_aligned_btc_eth_extremes() -> None:

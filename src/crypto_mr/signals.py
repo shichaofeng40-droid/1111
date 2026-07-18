@@ -42,6 +42,21 @@ def residual_zscore(
     return deviation.div(scale.where(scale > 0.0))
 
 
+def trend_direction_score(close: pd.DataFrame, cfg: SignalConfig) -> pd.DataFrame:
+    """Return a signed fast/slow signal: negative is long, positive is short."""
+    valid_close = _valid_close(close)
+    fast = valid_close.rolling(
+        cfg.fast_ma_hours,
+        min_periods=cfg.fast_ma_hours,
+    ).mean()
+    slow = valid_close.rolling(
+        cfg.slow_ma_hours,
+        min_periods=cfg.slow_ma_hours,
+    ).mean()
+    score = fast.div(slow.where(slow > 0.0)).sub(1.0).mul(-1.0)
+    return score.where(valid_close.notna() & fast.notna() & slow.notna())
+
+
 def _extreme_trend_masks(
     close: pd.DataFrame, cfg: SignalConfig
 ) -> tuple[

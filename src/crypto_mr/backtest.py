@@ -1,4 +1,6 @@
 from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
 
 import numpy as np
 import pandas as pd
@@ -41,9 +43,15 @@ from crypto_mr.portfolio import (
     apply_event_actions,
     build_target_weights,
     update_position_intents,
+    update_trend_intents,
 )
 from crypto_mr.result_audit import PNL_COLUMNS, attach_result_audit
-from crypto_mr.signals import market_stress, residual_zscore, trend_scale
+from crypto_mr.signals import (
+    market_stress,
+    residual_zscore,
+    trend_direction_score,
+    trend_scale,
+)
 from crypto_mr.types import BacktestResult, MarketData, UniverseSnapshot
 from crypto_mr.universe import (
     compute_candidate_diagnostics,
@@ -52,9 +60,33 @@ from crypto_mr.universe import (
 )
 
 
-__all__ = ("execute_rebalance", "funding_cashflow", "run_backtest")
+__all__ = (
+    "BacktestOptions",
+    "StrategyVariant",
+    "execute_rebalance",
+    "funding_cashflow",
+    "run_backtest",
+)
 
 ACCOUNT_EVENT_COLUMNS = ("timestamp", "stage", "symbol", "event", "reason")
+
+
+class StrategyVariant(str, Enum):
+    MAIN = "main"
+    MEAN_REVERSION_WITHOUT_TREND_FILTER = "mean_reversion_without_trend_filter"
+    TREND_FILTER_WITHOUT_MEAN_REVERSION = "trend_filter_without_mean_reversion"
+
+
+@dataclass(frozen=True)
+class BacktestOptions:
+    variant: StrategyVariant = StrategyVariant.MAIN
+    model_filter_enabled: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.variant, StrategyVariant):
+            raise TypeError("variant must be a StrategyVariant")
+        if not isinstance(self.model_filter_enabled, bool):
+            raise TypeError("model_filter_enabled must be bool")
 
 
 def run_backtest(
@@ -65,9 +97,11 @@ def run_backtest(
     events: Mapping[object, object] | list[dict[str, object]] | None = None,
     model_service: ModelService | None = None,
     universe_snapshot: UniverseSnapshot | None = None,
+    options: BacktestOptions | None = None,
 ) -> BacktestResult:
     """Run a causal hourly backtest with deterministic conservative termination."""
     frames, index, symbols = _normalized_market_data(market_data)
+    resolved_options = options or BacktestOptions()
     if not np.isfinite(initial_equity) or initial_equity <= 0.0:
         raise ValueError("initial_equity must be finite and positive")
 
@@ -83,9 +117,23 @@ def run_backtest(
     )
     holding_hours = zero.copy()
     previous_sides = {str(symbol): "flat" for symbol in symbols}
-    precomputed = _precompute_signals(frames["close"], frames["funding_rate"], cfg)
-    event_schedule = prepare_event_schedule(events, index)
+    precomputed = _precompute_signals(
+        frames["close"],
+        frames["funding_rate"],
+        cfg,
+        resolved_options,
+    )
+    model_filter_enabled = resolved_options.model_filter_enabled and cfg.model.mode != "off"
+    event_schedule = prepare_event_schedule(
+        events if model_filter_enabled else None,
+        index,
+    )
     z_cache: dict[tuple[str, ...], pd.DataFrame] = {}
+    trend_table = (
+        trend_direction_score(frames["close"], cfg.signal)
+        if resolved_options.variant is StrategyVariant.TREND_FILTER_WITHOUT_MEAN_REVERSION
+        else None
+    )
 
     equity_values: list[float] = []
     cash_values: list[float] = []
@@ -226,18 +274,24 @@ def run_backtest(
         event_audit.extend(event_schedule.audit.get(timestamp, ()))
         event_batch = list(event_schedule.batches.get(timestamp, ()))
         if effective_snapshot.active and healthy:
-            reference = effective_snapshot.reference
-            if reference not in z_cache:
-                z_cache[reference] = residual_zscore(
-                    frames["close"],
-                    reference,
-                    cfg.signal,
-                )
+            if trend_table is not None:
+                signal_table = trend_table
+                intent_builder = update_trend_intents
+            else:
+                reference = effective_snapshot.reference
+                if reference not in z_cache:
+                    z_cache[reference] = residual_zscore(
+                        frames["close"],
+                        reference,
+                        cfg.signal,
+                    )
+                signal_table = z_cache[reference]
+                intent_builder = update_position_intents
             decision = _target_at_close(
                 timestamp=timestamp,
                 offset=offset,
                 symbols=symbols,
-                z_table=z_cache[reference],
+                z_table=signal_table,
                 precomputed=precomputed,
                 actual_weights=actual_weights,
                 current_sides=current_sides,
@@ -245,7 +299,8 @@ def run_backtest(
                 universe=effective_snapshot,
                 cfg=cfg,
                 event_batch=event_batch,
-                model_service=model_service,
+                model_service=model_service if model_filter_enabled else None,
+                intent_builder=intent_builder,
             )
             pending_target = decision.target_weights
             pending_constraints = decision.execution_constraints
@@ -278,7 +333,12 @@ def run_backtest(
         pnl=pd.DataFrame(columns=PNL_COLUMNS),
         symbol_pnl=pd.DataFrame(0.0, index=index, columns=symbols),
         market_returns=pd.DataFrame(index=index, columns=symbols, dtype=float),
-        metadata={"initial_equity": float(initial_equity), "strategy": "mean_reversion_momentum"},
+        metadata={
+            "initial_equity": float(initial_equity),
+            "strategy": "mean_reversion_momentum",
+            "strategy_variant": resolved_options.variant.value,
+            "model_filter_enabled": model_filter_enabled,
+        },
     )
     aligned_market_data = MarketData(
         open=frames["open"],
@@ -356,22 +416,34 @@ def _precompute_signals(
     close: pd.DataFrame,
     funding_rate: pd.DataFrame,
     cfg: AppConfig,
+    options: BacktestOptions,
 ) -> PrecomputedSignals:
+    trend_builder = trend_scale if options.variant is StrategyVariant.MAIN else _unity_trend_scale
     return precompute_signals(
         close,
         funding_rate,
         cfg,
-        trend_builder=trend_scale,
+        trend_builder=trend_builder,
         stress_builder=market_stress,
     )
 
 
 def _target_at_close(
+    *,
+    intent_builder: object | None = None,
     **kwargs: object,
 ) -> DecisionOutcome:
     return target_at_close(
         **kwargs,
-        intent_builder=update_position_intents,
+        intent_builder=(update_position_intents if intent_builder is None else intent_builder),
         weight_builder=build_target_weights,
         action_applier=apply_event_actions,
+    )
+
+
+def _unity_trend_scale(close: pd.DataFrame, cfg: object) -> pd.DataFrame:
+    del cfg
+    return pd.DataFrame(
+        {f"{symbol}_{side}": 1.0 for symbol in close.columns for side in ("long", "short")},
+        index=close.index,
     )

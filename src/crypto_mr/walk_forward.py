@@ -18,6 +18,7 @@ GRID_LEVELS = {
     "entry_z": (1.25, 1.5, 1.75),
 }
 STABILITY_MAX_SHARPE_DROP = 0.5
+DISQUALIFIED_SCORE = -float(np.finfo(float).max)
 
 
 @dataclass(frozen=True)
@@ -48,8 +49,11 @@ class CandidateEvaluation:
     params: dict[str, float | int]
     validation_metrics: dict[str, object]
     validation_sharpe: float
+    selection_score: float
     neighbor_median_sharpe: float
     stable: bool
+    disqualified: bool
+    disqualification_reason: str | None
     selected: bool
     selection_reason: str
 
@@ -58,8 +62,11 @@ class CandidateEvaluation:
             "params": dict(self.params),
             "validation_metrics": self.validation_metrics,
             "validation_sharpe": self.validation_sharpe,
+            "selection_score": self.selection_score,
             "neighbor_median_sharpe": self.neighbor_median_sharpe,
             "stable": self.stable,
+            "disqualified": self.disqualified,
+            "disqualification_reason": self.disqualification_reason,
             "selected": self.selected,
             "selection_reason": self.selection_reason,
         }
@@ -174,7 +181,8 @@ def run_walk_forward(
     initial_equity: float = 10_000.0,
     backtest_runner: BacktestRunner = run_backtest,
 ) -> WalkForwardResult:
-    splits = make_walk_forward_splits(market_data.close.index)
+    market_index = _validated_market_index(market_data)
+    splits = make_walk_forward_splits(market_index)
     if not splits:
         raise ValueError("at least 18 complete calendar months are required")
     folds: list[WalkForwardFoldResult] = []
@@ -186,7 +194,9 @@ def run_walk_forward(
             split.validation_end,
         )
         metrics_by_params: dict[tuple[float | int, ...], dict[str, object]] = {}
+        validation_sharpe_by_params: dict[tuple[float | int, ...], float] = {}
         sharpe_by_params: dict[tuple[float | int, ...], float] = {}
+        disqualified: set[tuple[float | int, ...]] = set()
         for params in grid:
             candidate_cfg = _config_with_signal_params(cfg, params)
             validation_run = backtest_runner(
@@ -202,25 +212,40 @@ def run_walk_forward(
             validation_metrics = compute_metrics(validation_only)
             key = _parameter_key(params)
             metrics_by_params[key] = validation_metrics
-            sharpe_by_params[key] = _finite_score(validation_metrics.get("sharpe", 0.0))
+            validation_sharpe = _finite_score(validation_metrics.get("sharpe", 0.0))
+            validation_sharpe_by_params[key] = validation_sharpe
+            if _bankrupt_by(validation_run, split.validation_end):
+                disqualified.add(key)
+                sharpe_by_params[key] = DISQUALIFIED_SCORE
+            else:
+                sharpe_by_params[key] = validation_sharpe
 
-        selection = _select_stable_candidate(grid, sharpe_by_params)
+        selection = _select_stable_candidate(grid, sharpe_by_params, disqualified)
         selected_key = _parameter_key(selection)
         candidates = tuple(
             CandidateEvaluation(
                 params=dict(params),
                 validation_metrics=metrics_by_params[_parameter_key(params)],
-                validation_sharpe=sharpe_by_params[_parameter_key(params)],
+                validation_sharpe=validation_sharpe_by_params[_parameter_key(params)],
+                selection_score=sharpe_by_params[_parameter_key(params)],
                 neighbor_median_sharpe=_neighbor_median(
                     params,
                     sharpe_by_params,
+                    disqualified,
                 ),
-                stable=_is_stable(params, sharpe_by_params),
+                stable=_is_stable(params, sharpe_by_params, disqualified),
+                disqualified=_parameter_key(params) in disqualified,
+                disqualification_reason=(
+                    "bankrupt_before_validation_end"
+                    if _parameter_key(params) in disqualified
+                    else None
+                ),
                 selected=_parameter_key(params) == selected_key,
                 selection_reason=_selection_reason(
                     params,
                     selected_key,
                     sharpe_by_params,
+                    disqualified,
                 ),
             )
             for params in grid
@@ -259,14 +284,18 @@ def run_walk_forward(
 def _select_stable_candidate(
     grid: tuple[dict[str, float | int], ...],
     scores: dict[tuple[float | int, ...], float],
+    disqualified: set[tuple[float | int, ...]],
 ) -> dict[str, float | int]:
-    stable = [params for params in grid if _is_stable(params, scores)]
-    candidates = stable or list(grid)
+    eligible = [params for params in grid if _parameter_key(params) not in disqualified]
+    if not eligible:
+        raise RuntimeError("all validation candidates were bankrupt before validation_end")
+    stable = [params for params in eligible if _is_stable(params, scores, disqualified)]
+    candidates = stable or eligible
     return max(
         candidates,
         key=lambda params: (
             scores[_parameter_key(params)],
-            _neighbor_median(params, scores),
+            _neighbor_median(params, scores, disqualified),
             tuple(-GRID_LEVELS[key].index(params[key]) for key in GRID_LEVELS),
         ),
     )
@@ -275,9 +304,12 @@ def _select_stable_candidate(
 def _is_stable(
     params: dict[str, float | int],
     scores: dict[tuple[float | int, ...], float],
+    disqualified: set[tuple[float | int, ...]],
 ) -> bool:
+    if _parameter_key(params) in disqualified:
+        return False
     score = scores[_parameter_key(params)]
-    neighbor_median = _neighbor_median(params, scores)
+    neighbor_median = _neighbor_median(params, scores, disqualified)
     return bool(
         np.isfinite(score)
         and np.isfinite(neighbor_median)
@@ -288,8 +320,13 @@ def _is_stable(
 def _neighbor_median(
     params: dict[str, float | int],
     scores: dict[tuple[float | int, ...], float],
+    disqualified: set[tuple[float | int, ...]],
 ) -> float:
-    values = [scores[key] for key in scores if _grid_distance(_params_from_key(key), params) == 1]
+    values = [
+        scores[key]
+        for key in scores
+        if key not in disqualified and _grid_distance(_params_from_key(key), params) == 1
+    ]
     return _finite_score(float(np.median(values)) if values else scores[_parameter_key(params)])
 
 
@@ -297,15 +334,20 @@ def _selection_reason(
     params: dict[str, float | int],
     selected_key: tuple[float | int, ...],
     scores: dict[tuple[float | int, ...], float],
+    disqualified: set[tuple[float | int, ...]],
 ) -> str:
     key = _parameter_key(params)
+    if key in disqualified:
+        return "disqualified_bankrupt_before_validation_end"
     if key == selected_key:
         return (
             "highest_validation_sharpe_among_stable_neighbors"
-            if _is_stable(params, scores)
+            if _is_stable(params, scores, disqualified)
             else "fallback_highest_validation_sharpe"
         )
-    return "stable_not_selected" if _is_stable(params, scores) else "unstable_neighbors"
+    return (
+        "stable_not_selected" if _is_stable(params, scores, disqualified) else "unstable_neighbors"
+    )
 
 
 def _config_with_signal_params(
@@ -338,7 +380,31 @@ def _normalized_index(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
         raise TypeError("index must be a DatetimeIndex")
     if index.tz is None:
         raise ValueError("index must be timezone-aware")
-    return pd.DatetimeIndex(index.tz_convert("UTC").unique()).sort_values()
+    normalized = pd.DatetimeIndex(index.tz_convert("UTC"))
+    if normalized.has_duplicates:
+        raise ValueError("index must not contain duplicate timestamps")
+    if not normalized.is_monotonic_increasing:
+        raise ValueError("index must be monotonic increasing")
+    return normalized
+
+
+def _validated_market_index(market_data: MarketData) -> pd.DatetimeIndex:
+    reference: pd.DatetimeIndex | None = None
+    for name in ("open", "high", "low", "close", "quote_volume", "funding_rate"):
+        frame = getattr(market_data, name)
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError(f"{name} must be a DataFrame")
+        try:
+            normalized = _normalized_index(frame.index)
+        except (TypeError, ValueError) as error:
+            raise type(error)(f"{name} {error}") from error
+        if reference is None:
+            reference = normalized
+        elif not normalized.equals(reference):
+            raise ValueError(f"{name} must use the same index as open")
+    if reference is None:
+        raise ValueError("market data has no frames")
+    return reference
 
 
 def _parameter_key(params: dict[str, float | int]) -> tuple[float | int, ...]:
@@ -365,6 +431,14 @@ def _finite_score(value: object) -> float:
     except (TypeError, ValueError):
         return -float(np.finfo(float).max)
     return number if np.isfinite(number) else -float(np.finfo(float).max)
+
+
+def _bankrupt_by(result: BacktestResult, end: pd.Timestamp) -> bool:
+    if not result.bankrupt:
+        return False
+    if result.termination_timestamp is None:
+        return True
+    return _utc_timestamp(pd.Timestamp(result.termination_timestamp)) <= _utc_timestamp(end)
 
 
 def _utc_timestamp(timestamp: pd.Timestamp) -> pd.Timestamp:

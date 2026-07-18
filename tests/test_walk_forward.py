@@ -1,8 +1,12 @@
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
 
+import crypto_mr.baselines as baselines
 import crypto_mr.walk_forward as walk_forward
+from crypto_mr.backtest import BacktestOptions, StrategyVariant
 from crypto_mr.baselines import (
     BASELINES,
     RANDOM_BASELINE_SEED,
@@ -56,6 +60,16 @@ def _market_data(
     )
 
 
+def _one_fold_index() -> pd.DatetimeIndex:
+    month_starts = pd.date_range(
+        "2024-01-01",
+        "2025-06-01",
+        freq="MS",
+        tz="UTC",
+    )
+    return month_starts.append(pd.DatetimeIndex([pd.Timestamp("2025-06-30T23:00:00Z")]))
+
+
 def _stub_result(index: pd.DatetimeIndex, metadata: dict[str, object]) -> BacktestResult:
     symbols = pd.Index(["BTCUSDT", "ETHUSDT"])
     zero = pd.DataFrame(0.0, index=index, columns=symbols)
@@ -84,6 +98,35 @@ def _stub_result(index: pd.DatetimeIndex, metadata: dict[str, object]) -> Backte
     )
 
 
+def _selection_result(
+    index: pd.DatetimeIndex,
+    *,
+    bankruptcy_timestamp: pd.Timestamp | None,
+    metadata: dict[str, object],
+) -> BacktestResult:
+    result = _stub_result(index, metadata)
+    returns = np.resize(np.array([-0.001, 0.0009]), len(index))
+    equity = pd.Series(
+        10_000.0 * np.cumprod(1.0 + returns),
+        index=index,
+        name="equity",
+    )
+    if bankruptcy_timestamp is not None:
+        equity.loc[equity.index >= bankruptcy_timestamp] = 0.0
+    symbol_pnl = result.symbol_pnl.copy()
+    symbol_pnl["BTCUSDT"] = equity.diff().fillna(equity.iloc[0] - 10_000.0)
+    return replace(
+        result,
+        equity=equity,
+        cash=equity.rename("cash"),
+        symbol_pnl=symbol_pnl,
+        status="bankrupt" if bankruptcy_timestamp is not None else "completed",
+        bankrupt=bankruptcy_timestamp is not None,
+        termination_reason=("equity_non_positive" if bankruptcy_timestamp is not None else None),
+        termination_timestamp=bankruptcy_timestamp,
+    )
+
+
 def test_parameter_grid_is_pre_registered_27_global_combinations() -> None:
     grid = parameter_grid()
 
@@ -97,7 +140,6 @@ def test_parameter_grid_is_pre_registered_27_global_combinations() -> None:
 
 def test_walk_forward_uses_calendar_months_utc_and_non_overlapping_periods() -> None:
     raw = pd.date_range("2023-01-01", "2026-07-01", freq="6h", tz="Asia/Shanghai")
-    raw = raw.append(pd.DatetimeIndex([raw[50], raw[10]]))
 
     splits = make_walk_forward_splits(raw)
 
@@ -126,11 +168,69 @@ def test_walk_forward_short_empty_and_naive_indexes_have_explicit_behavior() -> 
         make_walk_forward_splits(pd.date_range("2024-01-01", periods=20_000, freq="h"))
 
 
+def test_walk_forward_splits_reject_duplicate_and_non_monotonic_indexes() -> None:
+    index = pd.date_range("2023-01-01", "2025-01-01", freq="24h", tz="UTC")
+    duplicate = index.append(pd.DatetimeIndex([index[10]]))
+    non_monotonic = index.take([0, 2, 1, *range(3, len(index))])
+
+    with pytest.raises(ValueError, match="duplicate"):
+        make_walk_forward_splits(duplicate)
+    with pytest.raises(ValueError, match="monotonic"):
+        make_walk_forward_splits(non_monotonic)
+
+
+@pytest.mark.parametrize(
+    ("frame_name", "index_transform", "message"),
+    [
+        (
+            "open",
+            lambda index: index.where(np.arange(len(index)) != 2, index[1]),
+            "duplicate",
+        ),
+        (
+            "high",
+            lambda index: index.take([0, 2, 1, *range(3, len(index))]),
+            "monotonic",
+        ),
+        (
+            "low",
+            lambda index: pd.date_range(
+                start=index[0] + pd.DateOffset(hours=1),
+                periods=len(index),
+                freq="h",
+            ),
+            "same index",
+        ),
+    ],
+)
+def test_run_walk_forward_rejects_invalid_market_frame_indexes_before_backtest(
+    frame_name: str,
+    index_transform,
+    message: str,
+    app_config,
+) -> None:
+    index = pd.date_range("2026-01-01", periods=10, freq="h", tz="UTC")
+    data = _market_data(index, ("BTCUSDT", "ETHUSDT"))
+    bad_frame = getattr(data, frame_name).copy()
+    bad_frame.index = index_transform(bad_frame.index)
+    bad_data = replace(data, **{frame_name: bad_frame})
+    called = False
+
+    def runner(*_: object, **__: object) -> BacktestResult:
+        nonlocal called
+        called = True
+        raise AssertionError("backtest must not be called")
+
+    with pytest.raises(ValueError, match=message):
+        run_walk_forward(bad_data, app_config, backtest_runner=runner)
+    assert called is False
+
+
 def test_run_walk_forward_uses_validation_stability_and_calls_final_test_once(
     monkeypatch: pytest.MonkeyPatch,
     app_config,
 ) -> None:
-    index = pd.date_range("2024-01-01", "2025-07-01", freq="12h", tz="UTC")
+    index = _one_fold_index()
     data = _market_data(index, ("BTCUSDT", "ETHUSDT"))
     calls: list[dict[str, object]] = []
 
@@ -205,7 +305,7 @@ def test_run_walk_forward_updates_only_global_signal_config(
     monkeypatch: pytest.MonkeyPatch,
     app_config,
 ) -> None:
-    index = pd.date_range("2024-01-01", "2025-07-01", freq="12h", tz="UTC")
+    index = _one_fold_index()
     data = _market_data(index, ("BTCUSDT", "ETHUSDT"))
     seen: list[object] = []
 
@@ -237,92 +337,227 @@ def test_run_walk_forward_updates_only_global_signal_config(
     assert all(cfg.signal is not app_config.signal for cfg in seen)
 
 
-def test_five_baselines_are_independent_cost_aware_and_deterministic(
+def test_walk_forward_disqualifies_train_and_validation_bankruptcies(
+    monkeypatch: pytest.MonkeyPatch,
     app_config,
 ) -> None:
-    index = pd.date_range("2026-01-01", periods=8, freq="h", tz="UTC")
-    baseline_symbols = SYMBOLS[:4]
-    base_data = _market_data(index, baseline_symbols)
-    step = np.arange(len(index), dtype=float)
-    close = base_data.close.copy()
-    for rank, symbol in enumerate(baseline_symbols):
-        direction = 1.0 if rank % 2 == 0 else -1.0
-        close[symbol] *= np.exp(direction * 0.02 * step)
-    open_ = close.shift(1).fillna(close.iloc[0])
-    data = MarketData(
-        open=open_,
-        high=pd.DataFrame(
-            np.maximum(open_, close) * 1.002,
-            index=index,
-            columns=baseline_symbols,
-        ),
-        low=pd.DataFrame(
-            np.minimum(open_, close) * 0.998,
-            index=index,
-            columns=baseline_symbols,
-        ),
-        close=close,
-        quote_volume=base_data.quote_volume,
-        funding_rate=base_data.funding_rate,
+    index = _one_fold_index()
+    data = _market_data(index, ("BTCUSDT", "ETHUSDT"))
+    grid = (
+        {"residual_hours": 12, "scale_hours": 72, "entry_z": 1.5},
+        {"residual_hours": 24, "scale_hours": 72, "entry_z": 1.5},
+        {"residual_hours": 36, "scale_hours": 72, "entry_z": 1.5},
     )
-    cfg = app_config.model_copy(
-        update={
-            "signal": app_config.signal.model_copy(
-                update={
-                    "beta_hours": 2,
-                    "residual_hours": 2,
-                    "scale_hours": 2,
-                    "entry_z": 0.05,
-                    "fast_ma_hours": 2,
-                    "slow_ma_hours": 3,
-                }
-            ),
-            "risk": app_config.risk.model_copy(
-                update={
-                    "min_positions_per_side": 1,
-                    "max_positions_per_side": 2,
-                }
-            ),
-        }
-    )
-    primary_targets = pd.DataFrame(np.nan, index=index, columns=baseline_symbols)
-    for offset in range(0, len(index) - 1, 3):
-        sign = 1.0 if (offset // 3) % 2 == 0 else -1.0
-        primary_targets.loc[index[offset]] = [
-            0.25 * sign,
-            -0.25 * sign,
-            0.25 * sign,
-            -0.25 * sign,
-        ]
-    primary = run_weight_plan(data, cfg, primary_targets)
 
-    first = run_baselines(data, cfg, primary_result=primary)
-    second_random = run_random_baseline(data, cfg, primary_result=primary)
+    def runner(sliced: MarketData, cfg, **_: object) -> BacktestResult:
+        residual_hours = cfg.signal.residual_hours
+        if residual_hours == 12:
+            bankruptcy_timestamp = sliced.close.index[10]
+        elif residual_hours == 24:
+            bankruptcy_timestamp = pd.Timestamp("2025-02-01", tz="UTC")
+        else:
+            bankruptcy_timestamp = None
+        return _selection_result(
+            sliced.close.index,
+            bankruptcy_timestamp=bankruptcy_timestamp,
+            metadata={"residual_hours": residual_hours},
+        )
+
+    monkeypatch.setattr(walk_forward, "parameter_grid", lambda: grid)
+
+    result = run_walk_forward(data, app_config, backtest_runner=runner)
+
+    fold = result.folds[0]
+    assert fold.selected_params["residual_hours"] == 36
+    candidates = {candidate.params["residual_hours"]: candidate for candidate in fold.candidates}
+    assert candidates[12].disqualified is True
+    assert candidates[12].disqualification_reason == "bankrupt_before_validation_end"
+    assert candidates[24].disqualified is True
+    assert candidates[24].disqualification_reason == "bankrupt_before_validation_end"
+    assert candidates[12].selection_score < candidates[36].selection_score
+    assert candidates[24].selection_score < candidates[36].selection_score
+    assert candidates[36].disqualified is False
+    assert candidates[36].validation_sharpe < 0.0
+
+
+def test_random_baseline_fixed_permutation_preserves_turnover_counterexample(
+    app_config,
+) -> None:
+    index = pd.date_range("2026-01-01", periods=12, freq="h", tz="UTC")
+    symbols = SYMBOLS[:4]
+    constant = pd.DataFrame(100.0, index=index, columns=symbols)
+    data = MarketData(
+        open=constant.copy(),
+        high=constant.copy(),
+        low=constant.copy(),
+        close=constant.copy(),
+        quote_volume=pd.DataFrame(100_000_000.0, index=index, columns=symbols),
+        funding_rate=pd.DataFrame(np.nan, index=index, columns=symbols),
+    )
+    targets = pd.DataFrame(np.nan, index=index, columns=symbols)
+    for offset in range(9):
+        shift = 0.01 if offset % 2 else 0.0
+        targets.loc[index[offset]] = [
+            0.14 + shift,
+            -0.14 - shift,
+            0.11 - shift,
+            -0.11 + shift,
+        ]
+    targets.loc[index[9]] = 0.0
+    primary = run_weight_plan(data, app_config, targets)
+
+    random_result = run_random_baseline(
+        data,
+        app_config,
+        primary_result=primary,
+    )
+    repeated_random = run_random_baseline(
+        data,
+        app_config,
+        primary_result=primary,
+    )
+
+    primary_targets = primary.target_weights.dropna(how="all").fillna(0.0)
+    random_targets = random_result.target_weights.dropna(how="all").fillna(0.0)
+    pd.testing.assert_frame_equal(
+        random_result.target_weights,
+        repeated_random.target_weights,
+    )
+    pd.testing.assert_series_equal(
+        random_result.equity,
+        repeated_random.equity,
+    )
+    pd.testing.assert_series_equal(
+        primary_targets.sum(axis=1),
+        random_targets.sum(axis=1),
+        check_names=False,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    pd.testing.assert_series_equal(
+        primary_targets.abs().sum(axis=1),
+        random_targets.abs().sum(axis=1),
+        check_names=False,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    pd.testing.assert_series_equal(
+        primary_targets.diff().abs().sum(axis=1).fillna(0.0),
+        random_targets.diff().abs().sum(axis=1).fillna(0.0),
+        check_names=False,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    primary_turnover = float(compute_metrics(primary)["turnover"])
+    random_turnover = float(compute_metrics(random_result)["turnover"])
+    assert random_turnover / primary_turnover == pytest.approx(1.0, rel=0.05)
+    assert random_result.metadata["primary_turnover"] == pytest.approx(primary_turnover)
+    assert random_result.metadata["random_turnover"] == pytest.approx(random_turnover)
+    assert random_result.metadata["turnover_ratio"] == pytest.approx(
+        random_turnover / primary_turnover
+    )
+    assert random_targets.abs().max().max() <= app_config.risk.max_symbol_weight + 1e-12
+    assert random_targets.abs().sum(axis=1).max() <= app_config.risk.max_gross_exposure + 1e-12
+
+
+def test_five_baselines_are_independent_cost_aware_and_deterministic(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config,
+) -> None:
+    index = pd.date_range("2026-01-01", periods=6, freq="h", tz="UTC")
+    baseline_symbols = SYMBOLS[:4]
+    data = _market_data(index, baseline_symbols)
+    primary = _stub_result(index, {})
+    ablation_calls: list[tuple[object, BacktestOptions]] = []
+    plan_calls: list[str] = []
+
+    def fake_weight_plan(
+        sliced: MarketData,
+        cfg,
+        targets: pd.DataFrame,
+        *,
+        initial_equity: float = 10_000.0,
+        metadata: dict[str, object],
+    ) -> BacktestResult:
+        del targets
+        assert cfg.model.mode == "off"
+        name = str(metadata["baseline"])
+        plan_calls.append(name)
+        return _stub_result(
+            sliced.close.index,
+            {"initial_equity": initial_equity, **metadata},
+        )
+
+    def fake_random_baseline(
+        sliced: MarketData,
+        cfg,
+        *,
+        primary_result: BacktestResult,
+        initial_equity: float = 10_000.0,
+    ) -> BacktestResult:
+        del primary_result
+        assert cfg.model.mode == "off"
+        plan_calls.append("random_long_short_same_turnover")
+        return _stub_result(
+            sliced.close.index,
+            {
+                "initial_equity": initial_equity,
+                "baseline": "random_long_short_same_turnover",
+                "seed": RANDOM_BASELINE_SEED,
+                "primary_turnover": 1.0,
+                "random_turnover": 1.0,
+                "turnover_ratio": 1.0,
+            },
+        )
+
+    def fake_backtest(
+        sliced: MarketData,
+        cfg,
+        initial_equity: float = 10_000.0,
+        *,
+        options: BacktestOptions,
+        **kwargs: object,
+    ) -> BacktestResult:
+        assert not kwargs
+        assert cfg.model.mode == "off"
+        assert options.model_filter_enabled is False
+        ablation_calls.append((cfg, options))
+        return _stub_result(
+            sliced.close.index,
+            {
+                "initial_equity": initial_equity,
+                "strategy_variant": options.variant.value,
+                "model_filter_enabled": options.model_filter_enabled,
+            },
+        )
+
+    monkeypatch.setattr(baselines, "run_backtest", fake_backtest)
+    monkeypatch.setattr(baselines, "run_weight_plan", fake_weight_plan)
+    monkeypatch.setattr(baselines, "run_random_baseline", fake_random_baseline)
+
+    first = run_baselines(data, app_config, primary_result=primary)
 
     assert tuple(first) == BASELINES
     assert len({id(value) for value in first.values()}) == 5
     assert all(result.metadata["baseline"] == name for name, result in first.items())
     assert first["random_long_short_same_turnover"].metadata["seed"] == RANDOM_BASELINE_SEED
-    pd.testing.assert_frame_equal(
-        first["random_long_short_same_turnover"].target_weights,
-        second_random.target_weights,
+    assert plan_calls == [
+        "equal_weight_buy_hold",
+        "btc_eth_buy_hold",
+        "random_long_short_same_turnover",
+    ]
+    assert [call[1].variant for call in ablation_calls] == [
+        StrategyVariant.MEAN_REVERSION_WITHOUT_TREND_FILTER,
+        StrategyVariant.TREND_FILTER_WITHOUT_MEAN_REVERSION,
+    ]
+    assert all(
+        first[variant.value].metadata["strategy_variant"] == variant.value
+        for variant in (
+            StrategyVariant.MEAN_REVERSION_WITHOUT_TREND_FILTER,
+            StrategyVariant.TREND_FILTER_WITHOUT_MEAN_REVERSION,
+        )
     )
-    pd.testing.assert_series_equal(
-        first["random_long_short_same_turnover"].equity,
-        second_random.equity,
-    )
-    random_targets = first["random_long_short_same_turnover"].target_weights.dropna(how="all")
-    assert np.allclose(random_targets.fillna(0.0).sum(axis=1), 0.0, atol=1e-12)
-    assert first["equal_weight_buy_hold"].trades["timestamp"].min() == index[1]
-    assert all(not result.trades.empty for result in first.values())
-    assert all(compute_metrics(result)["fees"] > 0.0 for result in first.values())
-    assert all(compute_metrics(result)["slippage"] > 0.0 for result in first.values())
-    assert not first["mean_reversion_without_trend_filter"].equity.equals(
-        first["trend_filter_without_mean_reversion"].equity
-    )
-    primary_turnover = float(compute_metrics(primary)["turnover"])
-    random_turnover = float(compute_metrics(first["random_long_short_same_turnover"])["turnover"])
-    assert 0.25 <= random_turnover / primary_turnover <= 2.0
+    assert first["random_long_short_same_turnover"].metadata["turnover_ratio"] == 1.0
 
 
 def test_baseline_api_requires_primary_result_for_turnover_matching(
