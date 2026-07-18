@@ -116,7 +116,10 @@ def _validate_event(
     if reason is not None:
         return None, _event_row(timestamp, published, "rejected", reason)
     assert isinstance(event, dict)
-    return event, _event_row(timestamp, published, "accepted", "")
+    normalized = dict(event)
+    assert published is not None
+    normalized["published_at"] = published.isoformat()
+    return normalized, _event_row(timestamp, published, "accepted", "")
 
 
 def _event_published_at(event: object) -> tuple[pd.Timestamp | None, str | None]:

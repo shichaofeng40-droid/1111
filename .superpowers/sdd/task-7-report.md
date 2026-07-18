@@ -2,13 +2,20 @@
 
 ## TDD Record
 
-Both review rounds were implemented test-first. Failing regressions were
+All three review rounds were implemented test-first. Failing regressions were
 observed before production changes for bankruptcy and intrabar adverse equity,
 held-position missing prices, rejected flat-candidate orders, next-open exits
 after universe removal, future events, result accounting ledgers, external
 snapshot causality, the rolling liquidity window, `block_new`, model failures
 and invalid responses, malformed Mapping input, mixed long/short intrabar
 equity, and empty market data.
+
+The third-round RED run additionally proved that a long position increased from
+about `9.998` to `18.995` units after a down gap despite `block_new`; incomplete,
+expired, wrong-direction, and unknown-symbol actions were applied; provider
+failures had no trace; raw action text exposed symbol/action values; accepted
+events reused the caller object; and a `pd.Timestamp` event never reached the
+real HTTP provider.
 
 ## Implemented
 
@@ -30,25 +37,40 @@ equity, and empty market data.
   missing rate use only the prior 30 complete UTC days; incomplete samples fail
   conservatively.
 - `block_new` blocks a flat entry and caps an existing same-direction position
-  at its current exposure while still allowing reductions and exits.
+  at its current exposure while still allowing reductions and exits. Its
+  `no_increase_symbols` constraint is queued with the close decision and
+  enforced again at the next open, so gaps cannot increase absolute quantity
+  or reverse a position.
 - Mapping and list event inputs share `published_at <= as_of` validation.
   Invalid, naive, out-of-range, off-index, non-list batch, and future inputs are
   rejected with deterministic audit timestamps and reasons.
-- Every top-level model evaluation records provider, model, prompt version,
-  canonical SHA-256 input hash, observational latency, safe raw action,
-  validated status/action, reason, and exception type. Sensitive event fields
-  and exception messages are not recorded.
+- Every provider attempt records the actual provider/model, fixed status and
+  reason, and exception type without exception messages. Fallback success
+  retains prior failures and the final provider; memory and disk cache hits
+  produce explicit cache traces. The outer audit consumes this trace without
+  adding a duplicate `validated_empty` row.
+- Every service result is revalidated through the full `RiskAction` schema at
+  the outer boundary. Expired, missing-field, unknown-symbol, and
+  wrong-direction actions are audited but never applied.
+- Raw action audit stores only item type, field presence, length, and SHA-256
+  fingerprints. It never stores raw symbol/action text, event secrets, API
+  keys, or exception messages.
+- Accepted events are copied and their `published_at` value is normalized to a
+  UTC ISO 8601 string. The caller's input is unchanged and both list/Mapping
+  paths remain causal.
 - `backtest.py` is a thin hourly loop. Execution/accounting, universe
   scheduling, event scheduling, position decisions, and model audit/hash logic
-  live in focused modules. `decision.py` is 219 lines after the final split.
+  live in focused modules. Action validation/fingerprinting and provider trace
+  types/normalization are separate from model invocation audit; `decision.py`
+  remains 226 lines.
 - Tests use deterministic local fixtures with no network access or randomness.
 
 ## Verification
 
-- `.venv/bin/python -m pytest tests/test_backtest.py tests/test_backtest_universe.py -q`
-  - `44 passed in 167.63s`
+- `.venv/bin/python -m pytest tests/test_backtest.py tests/test_backtest_universe.py tests/test_model_filter.py -q`
+  - `129 passed in 156.19s`
 - `.venv/bin/python -m pytest -q`
-  - `213 passed in 311.05s`
+  - `230 passed in 308.02s`
 - `.venv/bin/ruff check src tests`
   - `All checks passed!`
 - `.venv/bin/ruff format --check` on all Task 7 changed Python files
@@ -63,7 +85,9 @@ equity, and empty market data.
 - `src/crypto_mr/decision.py`
 - `src/crypto_mr/event_schedule.py`
 - `src/crypto_mr/execution.py`
+- `src/crypto_mr/model_action_validation.py`
 - `src/crypto_mr/model_audit.py`
+- `src/crypto_mr/model_filter/audit.py`
 - `src/crypto_mr/model_filter/providers.py`
 - `src/crypto_mr/model_filter/service.py`
 - `src/crypto_mr/types.py`

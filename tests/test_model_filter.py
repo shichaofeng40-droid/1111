@@ -52,10 +52,14 @@ class FakeProvider:
         response: object = None,
         *,
         error: Exception | None = None,
+        provider_name: str = "fixture-provider",
+        model_name: str = "fixture-model",
     ) -> None:
         self.response = [] if response is None else response
         self.error = error
         self.calls = 0
+        self.provider_name = provider_name
+        self.model_name = model_name
 
     def analyze(self, events: list[dict[str, object]]) -> object:
         self.calls += 1
@@ -157,6 +161,11 @@ def test_provider_failure_falls_back_to_no_actions(error: Exception) -> None:
     service = ModelRiskService(ModelConfig(), [provider])
 
     assert service.evaluate([{"headline": "notice"}], {"BTCUSDT": "long"}, AS_OF) == []
+    trace = service.attempt_trace()
+    assert [(attempt.status, attempt.reason, attempt.error) for attempt in trace] == [
+        ("error", "provider_error", type(error).__name__)
+    ]
+    assert str(error) not in repr(trace)
 
 
 def test_invalid_provider_output_falls_back_to_no_actions() -> None:
@@ -164,6 +173,85 @@ def test_invalid_provider_output_falls_back_to_no_actions() -> None:
     service = ModelRiskService(ModelConfig(), [provider])
 
     assert service.evaluate([{"headline": "notice"}], {"BTCUSDT": "long"}, AS_OF) == []
+    assert [
+        (attempt.status, attempt.reason, attempt.error) for attempt in service.attempt_trace()
+    ] == [("invalid", "schema_validation_failed", "ValidationError")]
+
+
+def test_provider_attempt_trace_preserves_failure_then_fallback_success() -> None:
+    failed = FakeProvider(
+        error=TimeoutError("MUST_NOT_BE_RECORDED"),
+        provider_name="deepseek",
+        model_name="deepseek-test",
+    )
+    fallback = FakeProvider(
+        [action_payload()],
+        provider_name="qwen",
+        model_name="qwen-test",
+    )
+    service = ModelRiskService(ModelConfig(), [failed, fallback])
+
+    result = service.evaluate(
+        [{"headline": "notice"}],
+        {"BTCUSDT": "long"},
+        AS_OF,
+    )
+    trace = service.attempt_trace()
+
+    assert [action.action for action in result] == ["reduce_long"]
+    assert [
+        (
+            attempt.provider,
+            attempt.model,
+            attempt.status,
+            attempt.reason,
+            attempt.error,
+        )
+        for attempt in trace
+    ] == [
+        (
+            "deepseek",
+            "deepseek-test",
+            "error",
+            "provider_error",
+            "TimeoutError",
+        ),
+        (
+            "qwen",
+            "qwen-test",
+            "success",
+            "provider_success",
+            "",
+        ),
+    ]
+    assert "MUST_NOT_BE_RECORDED" not in repr(trace)
+
+
+def test_provider_attempt_trace_marks_schema_failure_as_invalid() -> None:
+    invalid = FakeProvider(
+        [action_payload(action="increase_long")],
+        provider_name="deepseek",
+        model_name="deepseek-test",
+    )
+    fallback = FakeProvider(
+        [action_payload()],
+        provider_name="local",
+        model_name="local-test",
+    )
+    service = ModelRiskService(ModelConfig(), [invalid, fallback])
+
+    result = service.evaluate(
+        [{"headline": "notice"}],
+        {"BTCUSDT": "long"},
+        AS_OF,
+    )
+    trace = service.attempt_trace()
+
+    assert [action.action for action in result] == ["reduce_long"]
+    assert [(attempt.status, attempt.reason, attempt.error) for attempt in trace] == [
+        ("invalid", "schema_validation_failed", "ValidationError"),
+        ("success", "provider_success", ""),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -664,6 +752,26 @@ def test_same_event_batch_reuses_valid_sha256_jsonl_cache(
     assert "public cache event" not in cached_text
     assert "ignored-input-secret" not in cached_text
     assert "environment-secret" not in cached_text
+    assert [
+        (attempt.provider, attempt.model, attempt.status, attempt.reason)
+        for attempt in second_service.attempt_trace()
+    ] == [("cache", "disk", "cache", "disk_cache_hit")]
+
+
+def test_memory_cache_hit_has_an_accurate_attempt_trace() -> None:
+    provider = FakeProvider([action_payload()])
+    service = ModelRiskService(ModelConfig(), [provider])
+    events = [{"headline": "notice"}]
+
+    service.evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+    result = service.evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+
+    assert [action.action for action in result] == ["reduce_long"]
+    assert [
+        (attempt.provider, attempt.model, attempt.status, attempt.reason)
+        for attempt in service.attempt_trace()
+    ] == [("cache", "memory", "cache", "memory_cache_hit")]
+    assert provider.calls == 1
 
 
 def test_expired_cache_is_not_reused(tmp_path: Path) -> None:

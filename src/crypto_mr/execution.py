@@ -33,6 +33,11 @@ class RebalanceOutcome:
 
 
 @dataclass(frozen=True)
+class ExecutionConstraints:
+    no_increase_symbols: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class AccountTermination:
     stage: str
     reason: str
@@ -102,6 +107,8 @@ def execute_rebalance_audited(
     equity: float,
     next_open: pd.Series,
     costs: CostConfig,
+    *,
+    constraints: ExecutionConstraints | None = None,
 ) -> RebalanceOutcome:
     symbols = target_weights.index
     quantities = current_quantities.reindex(symbols, fill_value=0.0).astype(float).copy()
@@ -109,6 +116,7 @@ def execute_rebalance_audited(
     rejected: list[dict[str, object]] = []
     slip = costs.slippage_bps / 10_000.0
     fee_rate = costs.taker_bps / 10_000.0
+    no_increase = constraints.no_increase_symbols if constraints is not None else frozenset()
 
     for symbol, target_weight in target_weights.items():
         current_quantity = float(quantities[symbol])
@@ -142,6 +150,15 @@ def execute_rebalance_audited(
             continue
         execution_price = raw_price * (1.0 + slip if delta_notional > 0.0 else 1.0 - slip)
         quantity_delta = -current_quantity if target == 0.0 else delta_notional / execution_price
+        if str(symbol) in no_increase:
+            desired_quantity = current_quantity + quantity_delta
+            constrained_quantity = _no_increase_quantity(
+                current_quantity,
+                desired_quantity,
+            )
+            quantity_delta = constrained_quantity - current_quantity
+            if abs(quantity_delta) < 1e-10:
+                continue
         executed_notional = abs(quantity_delta * execution_price)
         trade = Trade(
             timestamp=timestamp.to_pydatetime(),
@@ -240,6 +257,7 @@ def process_account_bar(
     funding_rates: pd.Series,
     costs: CostConfig,
     symbols: pd.Index,
+    pending_constraints: ExecutionConstraints | None = None,
 ) -> AccountBarOutcome:
     zero = pd.Series(0.0, index=symbols, dtype=float)
     quantities = current_quantities.reindex(symbols, fill_value=0.0).astype(float).copy()
@@ -284,6 +302,7 @@ def process_account_bar(
             equity=open_equity,
             next_open=valid_open,
             costs=costs,
+            constraints=pending_constraints,
         )
         quantities = execution.quantities
         trades = execution.trades
@@ -423,3 +442,11 @@ def _finite_positive(value: object) -> float | None:
 
 def _position_symbols(quantities: pd.Series) -> tuple[str, ...]:
     return tuple(str(symbol) for symbol in held_symbols(quantities))
+
+
+def _no_increase_quantity(current: float, desired: float) -> float:
+    if current > 1e-12:
+        return min(max(desired, 0.0), current)
+    if current < -1e-12:
+        return max(min(desired, 0.0), current)
+    return 0.0

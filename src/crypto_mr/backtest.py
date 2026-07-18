@@ -24,6 +24,7 @@ from crypto_mr.execution import (
     FUNDING_COLUMNS,
     REJECTED_ORDER_COLUMNS,
     TRADE_COLUMNS,
+    ExecutionConstraints,
     advance_holding_hours,
     execute_rebalance,
     funding_cashflow,
@@ -73,6 +74,7 @@ def run_backtest(
     cash = float(initial_equity)
     quantities = zero.copy()
     pending_target: pd.Series | None = None
+    pending_constraints: ExecutionConstraints | None = None
     snapshot = (
         validate_initial_snapshot(universe_snapshot, index[0])
         if universe_snapshot is not None
@@ -109,7 +111,7 @@ def run_backtest(
         reason: str,
         affected: tuple[str, ...] = (),
     ) -> None:
-        nonlocal bankrupt, cash, pending_target, quantities
+        nonlocal bankrupt, cash, pending_constraints, pending_target, quantities
         nonlocal status, termination_reason, termination_timestamp
         bankrupt = True
         status = "bankrupt"
@@ -118,6 +120,7 @@ def run_backtest(
         cash = 0.0
         quantities = zero.copy()
         pending_target = None
+        pending_constraints = None
         for symbol in affected or ("",):
             account_events.append(
                 {
@@ -159,8 +162,10 @@ def run_backtest(
             funding_rates=frames["funding_rate"].iloc[offset],
             costs=cfg.costs,
             symbols=symbols,
+            pending_constraints=pending_constraints,
         )
         pending_target = None
+        pending_constraints = None
         cash = accounting.cash
         quantities = accounting.quantities
         trades_ledger.extend(trade_rows(accounting.trades))
@@ -242,10 +247,12 @@ def run_backtest(
                 model_service=model_service,
             )
             pending_target = decision.target_weights
+            pending_constraints = decision.execution_constraints
             model_actions.extend(decision.model_actions)
             model_audit.extend(decision.model_audit)
         else:
             pending_target = zero.copy()
+            pending_constraints = ExecutionConstraints()
 
         append_state(timestamp, equity, actual_weights, pending_target)
 

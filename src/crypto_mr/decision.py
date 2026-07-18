@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 
 from crypto_mr.config import AppConfig
+from crypto_mr.execution import ExecutionConstraints
 from crypto_mr.model_audit import ModelService, model_actions
 from crypto_mr.portfolio import (
     apply_event_actions,
@@ -31,6 +32,7 @@ class PrecomputedSignals:
 @dataclass(frozen=True)
 class DecisionOutcome:
     target_weights: pd.Series
+    execution_constraints: ExecutionConstraints
     model_actions: tuple[dict[str, object], ...]
     model_audit: tuple[dict[str, object], ...]
 
@@ -178,6 +180,11 @@ def target_at_close(
         numeric = pd.Series(0.0, index=symbols, dtype=float)
     return DecisionOutcome(
         target_weights=numeric.astype(float),
+        execution_constraints=ExecutionConstraints(
+            no_increase_symbols=frozenset(
+                symbol for symbol, action in actions.items() if action == "block_new"
+            )
+        ),
         model_actions=tuple(action_rows),
         model_audit=tuple(audit_rows),
     )

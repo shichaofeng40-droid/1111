@@ -7,6 +7,9 @@ from typing import Any, Protocol
 
 import pandas as pd
 
+from crypto_mr.model_action_validation import safe_raw_action, validate_model_action
+from crypto_mr.model_filter.audit import normalized_attempt_trace
+
 
 MODEL_ACTION_COLUMNS = (
     "timestamp",
@@ -89,6 +92,14 @@ def model_actions(
         )
 
     latency_ms = max(0.0, (time.monotonic() - started_at) * 1_000.0)
+    trace_rows = _attempt_audit_rows(
+        model_service,
+        timestamp=timestamp,
+        metadata=metadata,
+        input_hash=input_hash,
+        latency_ms=latency_ms,
+    )
+    result_metadata = _result_metadata(metadata, trace_rows)
     if not isinstance(evaluated, Sequence) or isinstance(
         evaluated,
         (str, bytes, bytearray),
@@ -97,27 +108,30 @@ def model_actions(
             {},
             [],
             [
+                *trace_rows,
                 _model_audit_row(
                     timestamp=timestamp,
-                    metadata=metadata,
+                    metadata=result_metadata,
                     input_hash=input_hash,
                     latency_ms=latency_ms,
-                    raw_action=_safe_raw_action(evaluated),
+                    raw_action=safe_raw_action(evaluated),
                     validated_action="",
                     status="invalid",
                     reason="invalid_model_response",
                     error="",
-                )
+                ),
             ],
         )
     if not evaluated:
+        if trace_rows:
+            return {}, [], trace_rows
         return (
             {},
             [],
             [
                 _model_audit_row(
                     timestamp=timestamp,
-                    metadata=metadata,
+                    metadata=result_metadata,
                     input_hash=input_hash,
                     latency_ms=latency_ms,
                     raw_action="[]",
@@ -131,63 +145,46 @@ def model_actions(
 
     actions: dict[str, str] = {}
     rows: list[dict[str, object]] = []
-    audit_rows: list[dict[str, object]] = []
-    valid_actions = {"neutral", "reduce_long", "reduce_short", "block_new"}
+    audit_rows: list[dict[str, object]] = list(trace_rows)
     for item in evaluated:
-        symbol = _action_field(item, "symbol")
-        action = _action_field(item, "action")
-        raw_action = _safe_raw_action(item)
-        if not isinstance(symbol, str) or not symbol:
+        validation = validate_model_action(item, candidates, timestamp)
+        if validation.action is None:
             audit_rows.append(
                 _model_audit_row(
                     timestamp=timestamp,
-                    metadata=metadata,
+                    metadata=result_metadata,
                     input_hash=input_hash,
                     latency_ms=latency_ms,
-                    raw_action=raw_action,
+                    raw_action=validation.raw_action,
                     validated_action="",
                     status="invalid",
-                    reason="invalid_symbol",
-                    error="",
+                    reason=validation.reason,
+                    error=validation.error,
                 )
             )
             continue
-        if action not in valid_actions:
-            audit_rows.append(
-                _model_audit_row(
-                    timestamp=timestamp,
-                    metadata=metadata,
-                    input_hash=input_hash,
-                    latency_ms=latency_ms,
-                    raw_action=raw_action,
-                    validated_action="",
-                    status="invalid",
-                    reason="invalid_action",
-                    error="",
-                )
-            )
-            continue
-        actions[symbol] = str(action)
+        validated = validation.action
+        actions[validated.symbol] = validated.action
         rows.append(
             {
                 "timestamp": timestamp,
-                "symbol": symbol,
-                "action": str(action),
-                "event_type": _action_field(item, "event_type"),
-                "severity": _action_field(item, "severity"),
-                "confidence": _action_field(item, "confidence"),
-                "valid_until": _action_field(item, "valid_until"),
-                "reason": _action_field(item, "reason"),
+                "symbol": validated.symbol,
+                "action": validated.action,
+                "event_type": validated.event_type,
+                "severity": validated.severity,
+                "confidence": validated.confidence,
+                "valid_until": validated.valid_until,
+                "reason": validated.reason,
             }
         )
         audit_rows.append(
             _model_audit_row(
                 timestamp=timestamp,
-                metadata=metadata,
+                metadata=result_metadata,
                 input_hash=input_hash,
                 latency_ms=latency_ms,
-                raw_action=raw_action,
-                validated_action=str(action),
+                raw_action=validation.raw_action,
+                validated_action=validated.action,
                 status="validated",
                 reason="",
                 error="",
@@ -277,28 +274,50 @@ def _safe_metadata(value: object, fallback: str) -> str:
     return normalized[:240] if normalized else fallback
 
 
-def _action_field(item: object, field: str) -> object:
-    if isinstance(item, Mapping):
-        return item.get(field)
-    return getattr(item, field, None)
+def _attempt_audit_rows(
+    model_service: ModelService,
+    *,
+    timestamp: pd.Timestamp,
+    metadata: Mapping[str, str],
+    input_hash: str,
+    latency_ms: float,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for attempt in normalized_attempt_trace(model_service):
+        attempt_metadata = {
+            "provider": attempt.provider,
+            "model": attempt.model,
+            "prompt_version": metadata["prompt_version"],
+        }
+        rows.append(
+            _model_audit_row(
+                timestamp=timestamp,
+                metadata=attempt_metadata,
+                input_hash=input_hash,
+                latency_ms=latency_ms,
+                raw_action="",
+                validated_action="",
+                status=attempt.status,
+                reason=attempt.reason,
+                error=attempt.error,
+            )
+        )
+    return rows
 
 
-def _safe_raw_action(item: object) -> str:
-    payload = {
-        "item_type": type(item).__name__,
-        "symbol": _safe_action_text(_action_field(item, "symbol")),
-        "action": _safe_action_text(_action_field(item, "action")),
-    }
-    return json.dumps(
-        payload,
-        ensure_ascii=True,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-
-
-def _safe_action_text(value: object) -> str:
-    return value[:80] if isinstance(value, str) else ""
+def _result_metadata(
+    fallback: Mapping[str, str],
+    trace_rows: Sequence[Mapping[str, object]],
+) -> dict[str, str]:
+    for row in reversed(trace_rows):
+        if row.get("status") not in {"success", "cache"}:
+            continue
+        return {
+            "provider": _safe_metadata(row.get("provider"), fallback["provider"]),
+            "model": _safe_metadata(row.get("model"), fallback["model"]),
+            "prompt_version": fallback["prompt_version"],
+        }
+    return dict(fallback)
 
 
 def _normalized_hash_event(event: object) -> dict[str, object]:

@@ -1,14 +1,21 @@
+import json
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pandas as pd
 import pytest
 
 import crypto_mr.backtest as backtest
 from crypto_mr.backtest import execute_rebalance, funding_cashflow
-from crypto_mr.config import AppConfig, load_config
+from crypto_mr.config import AppConfig, ModelConfig, load_config
+from crypto_mr.event_schedule import prepare_event_schedule
+from crypto_mr.execution import ExecutionConstraints, execute_rebalance_audited
+from crypto_mr.model_audit import model_actions
+from crypto_mr.model_filter.providers import OpenAICompatibleProvider
+from crypto_mr.model_filter.schema import RiskAction
+from crypto_mr.model_filter.service import ModelRiskService
 from crypto_mr.types import MarketData, UniverseSnapshot
 
 
@@ -23,6 +30,23 @@ SYMBOLS = (
     "SOLUSDT",
     "BNBUSDT",
 )
+
+
+def model_action(
+    *,
+    symbol: str = "BTCUSDT",
+    action: str = "reduce_long",
+    as_of: pd.Timestamp = pd.Timestamp("2026-01-05T00:00:00Z"),
+) -> dict[str, object]:
+    return {
+        "symbol": symbol,
+        "action": action,
+        "event_type": "exchange",
+        "severity": "high",
+        "confidence": 0.9,
+        "valid_until": as_of + timedelta(hours=4),
+        "reason": "public risk",
+    }
 
 
 def compact_market_data(
@@ -204,6 +228,35 @@ def test_zero_target_fully_closes_existing_quantity() -> None:
     assert quantities["BTCUSDT"] == 0.0
     assert trades[0].quantity == -10.0
     assert trades[0].execution_price == pytest.approx(99.98)
+
+
+@pytest.mark.parametrize(
+    ("current_quantity", "target_weight", "expected_trade_quantity"),
+    [
+        (10.0, -0.10, -10.0),
+        (-10.0, 0.10, 10.0),
+    ],
+)
+def test_no_increase_constraint_closes_instead_of_reversing(
+    current_quantity: float,
+    target_weight: float,
+    expected_trade_quantity: float,
+) -> None:
+    cfg = load_config(Path("configs/research.yaml"))
+
+    outcome = execute_rebalance_audited(
+        timestamp=pd.Timestamp("2026-01-01T01:00Z"),
+        current_quantities=pd.Series({"BTCUSDT": current_quantity}),
+        target_weights=pd.Series({"BTCUSDT": target_weight}),
+        equity=10_000.0,
+        next_open=pd.Series({"BTCUSDT": 100.0}),
+        costs=cfg.costs,
+        constraints=ExecutionConstraints(no_increase_symbols=frozenset({"BTCUSDT"})),
+    )
+
+    assert outcome.quantities["BTCUSDT"] == 0.0
+    assert outcome.trades[0].quantity == expected_trade_quantity
+    assert outcome.trades[0].fee > 0.0
 
 
 def test_positive_funding_is_paid_by_longs_and_received_by_shorts() -> None:
@@ -833,9 +886,9 @@ def test_mapping_events_use_the_same_as_of_validation(
         def __init__(self) -> None:
             self.calls = 0
 
-        def evaluate(self, *args: object, **kwargs: object) -> list[SimpleNamespace]:
+        def evaluate(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
             self.calls += 1
-            return [SimpleNamespace(symbol="BTCUSDT", action="block_new")]
+            return [model_action(action="block_new")]
 
     index = pd.date_range("2026-01-05", periods=2, freq="h", tz="UTC")
     data = compact_market_data(index)
@@ -917,8 +970,8 @@ def test_block_new_keeps_an_existing_long_and_allows_core_reduction(
     app_config: AppConfig,
 ) -> None:
     class BlockingModelService:
-        def evaluate(self, *args: object, **kwargs: object) -> list[SimpleNamespace]:
-            return [SimpleNamespace(symbol="BTCUSDT", action="block_new")]
+        def evaluate(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
+            return [model_action(action="block_new", as_of=index[1])]
 
     index = pd.date_range("2026-01-05", periods=3, freq="h", tz="UTC")
     data = compact_market_data(index)
@@ -950,8 +1003,8 @@ def test_block_new_still_blocks_a_flat_candidate(
     app_config: AppConfig,
 ) -> None:
     class BlockingModelService:
-        def evaluate(self, *args: object, **kwargs: object) -> list[SimpleNamespace]:
-            return [SimpleNamespace(symbol="BTCUSDT", action="block_new")]
+        def evaluate(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
+            return [model_action(action="block_new", as_of=index[0])]
 
     index = pd.date_range("2026-01-05", periods=2, freq="h", tz="UTC")
     data = compact_market_data(index)
@@ -970,6 +1023,330 @@ def test_block_new_still_blocks_a_flat_candidate(
     assert result.trades.empty
 
 
+def test_block_new_prevents_long_quantity_increase_after_down_gap(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    class BlockingModelService:
+        def evaluate(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
+            return [model_action(action="block_new", as_of=index[1])]
+
+    index = pd.date_range("2026-01-05", periods=3, freq="h", tz="UTC")
+    data = compact_market_data(
+        index,
+        btc_open=[100.0, 100.0, 50.0],
+        btc_close=[100.0, 100.0, 50.0],
+    )
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target, target, target])
+
+    result = backtest.run_backtest(
+        data,
+        app_config,
+        events=[{"published_at": index[1], "headline": "Risk notice"}],
+        model_service=BlockingModelService(),
+    )
+
+    before = result.quantities.loc[index[1], "BTCUSDT"]
+    after = result.quantities.loc[index[2], "BTCUSDT"]
+    gap_trades = result.trades[result.trades["timestamp"] == index[2]]
+    assert after == pytest.approx(before)
+    assert gap_trades.empty
+    assert result.cash.loc[index[2]] == pytest.approx(result.cash.loc[index[1]])
+
+
+def test_block_new_allows_short_reduction_after_up_gap_with_normal_cost_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    class BlockingModelService:
+        def evaluate(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
+            return [model_action(action="block_new", as_of=index[1])]
+
+    index = pd.date_range("2026-01-05", periods=3, freq="h", tz="UTC")
+    data = compact_market_data(
+        index,
+        btc_open=[100.0, 100.0, 200.0],
+        btc_close=[100.0, 100.0, 200.0],
+    )
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = -0.10
+    force_targets(monkeypatch, [target, target, target])
+    monkeypatch.setattr(
+        backtest,
+        "update_position_intents",
+        lambda z, current_sides, holding_hours, cfg, universe=None: {
+            symbol: "short" if symbol == "BTCUSDT" else "flat" for symbol in z.index
+        },
+    )
+
+    result = backtest.run_backtest(
+        data,
+        app_config,
+        events=[{"published_at": index[1], "headline": "Risk notice"}],
+        model_service=BlockingModelService(),
+    )
+
+    before = result.quantities.loc[index[1], "BTCUSDT"]
+    after = result.quantities.loc[index[2], "BTCUSDT"]
+    gap_trade = result.trades[result.trades["timestamp"] == index[2]].iloc[0]
+    assert before < after <= 0.0
+    assert abs(after) <= abs(before)
+    assert gap_trade["quantity"] > 0.0
+    assert gap_trade["execution_price"] == pytest.approx(200.04)
+    assert gap_trade["fee"] == pytest.approx(
+        abs(gap_trade["quantity"] * gap_trade["execution_price"])
+        * app_config.costs.taker_bps
+        / 10_000.0
+    )
+
+
+@pytest.mark.parametrize(
+    ("item", "intents", "reason"),
+    [
+        (
+            {"symbol": "BTCUSDT", "action": "reduce_long"},
+            {"BTCUSDT": "long"},
+            "schema_validation_failed",
+        ),
+        (
+            model_action(
+                action="reduce_long",
+                as_of=pd.Timestamp("2026-01-04T20:00:00Z"),
+            ),
+            {"BTCUSDT": "long"},
+            "action_expired",
+        ),
+        (
+            model_action(action="reduce_short"),
+            {"BTCUSDT": "long"},
+            "candidate_direction_mismatch",
+        ),
+        (
+            model_action(symbol="ETHUSDT", action="reduce_long"),
+            {"BTCUSDT": "long"},
+            "symbol_not_candidate",
+        ),
+    ],
+)
+def test_outer_model_validation_rejects_invalid_risk_actions(
+    item: dict[str, object],
+    intents: dict[str, str],
+    reason: str,
+) -> None:
+    class RawModelService:
+        def evaluate(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
+            return [item]
+
+    actions, rows, audit = model_actions(
+        [{"published_at": "2026-01-05T00:00:00+00:00", "headline": "Notice"}],
+        intents,
+        pd.Timestamp("2026-01-05T00:00:00Z"),
+        RawModelService(),
+    )
+
+    assert actions == {}
+    assert rows == []
+    assert audit[0]["status"] == "invalid"
+    assert audit[0]["reason"] == reason
+
+
+def test_outer_model_validation_accepts_an_existing_risk_action() -> None:
+    action = RiskAction.model_validate(model_action())
+
+    class TypedModelService:
+        def evaluate(self, *args: object, **kwargs: object) -> list[RiskAction]:
+            return [action]
+
+    actions, rows, audit = model_actions(
+        [{"published_at": "2026-01-05T00:00:00+00:00", "headline": "Notice"}],
+        {"BTCUSDT": "long"},
+        pd.Timestamp("2026-01-05T00:00:00Z"),
+        TypedModelService(),
+    )
+
+    assert actions == {"BTCUSDT": "reduce_long"}
+    assert rows[0]["valid_until"] == action.valid_until
+    assert audit[0]["status"] == "validated"
+
+
+def test_raw_action_audit_never_contains_symbol_or_action_text() -> None:
+    class SensitiveModelService:
+        def evaluate(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
+            return [
+                {
+                    "symbol": "api_key",
+                    "action": "MUST_NOT_BE_RECORDED",
+                    "secret": "MUST_NOT_BE_RECORDED",
+                }
+            ]
+
+    _, _, audit = model_actions(
+        [{"published_at": "2026-01-05T00:00:00+00:00", "headline": "Notice"}],
+        {"BTCUSDT": "long"},
+        pd.Timestamp("2026-01-05T00:00:00Z"),
+        SensitiveModelService(),
+    )
+
+    audit_text = " ".join(str(value) for row in audit for value in row.values())
+    assert "api_key" not in audit_text
+    assert "MUST_NOT_BE_RECORDED" not in audit_text
+    assert "sha256" in str(audit[0]["raw_action"])
+
+
+def test_outer_model_audit_merges_provider_trace_without_validated_empty() -> None:
+    class TracedEmptyService:
+        def evaluate(self, *args: object, **kwargs: object) -> list[RiskAction]:
+            return []
+
+        def attempt_trace(self) -> tuple[dict[str, str], ...]:
+            return (
+                {
+                    "provider": "deepseek",
+                    "model": "deepseek-test",
+                    "status": "error",
+                    "reason": "provider_error",
+                    "error": "TimeoutError",
+                },
+                {
+                    "provider": "qwen",
+                    "model": "qwen-test",
+                    "status": "success",
+                    "reason": "provider_success",
+                    "error": "",
+                },
+            )
+
+    _, _, audit = model_actions(
+        [{"published_at": "2026-01-05T00:00:00+00:00", "headline": "Notice"}],
+        {"BTCUSDT": "long"},
+        pd.Timestamp("2026-01-05T00:00:00Z"),
+        TracedEmptyService(),
+    )
+
+    assert [(row["provider"], row["status"]) for row in audit] == [
+        ("deepseek", "error"),
+        ("qwen", "success"),
+    ]
+    assert all(row["status"] != "validated_empty" for row in audit)
+
+
+def test_validated_action_uses_the_successful_fallback_provider_metadata() -> None:
+    action = RiskAction.model_validate(model_action())
+
+    class TracedActionService:
+        def evaluate(self, *args: object, **kwargs: object) -> list[RiskAction]:
+            return [action]
+
+        def attempt_trace(self) -> tuple[dict[str, str], ...]:
+            return (
+                {
+                    "provider": "deepseek",
+                    "model": "deepseek-test",
+                    "status": "error",
+                    "reason": "provider_error",
+                    "error": "TimeoutError",
+                },
+                {
+                    "provider": "qwen",
+                    "model": "qwen-test",
+                    "status": "success",
+                    "reason": "provider_success",
+                    "error": "",
+                },
+            )
+
+    _, _, audit = model_actions(
+        [{"published_at": "2026-01-05T00:00:00+00:00", "headline": "Notice"}],
+        {"BTCUSDT": "long"},
+        pd.Timestamp("2026-01-05T00:00:00Z"),
+        TracedActionService(),
+    )
+
+    assert [(row["provider"], row["model"], row["status"]) for row in audit] == [
+        ("deepseek", "deepseek-test", "error"),
+        ("qwen", "qwen-test", "success"),
+        ("qwen", "qwen-test", "validated"),
+    ]
+
+
+def test_event_schedule_normalizes_published_at_without_mutating_input() -> None:
+    index = pd.date_range("2026-01-05", periods=2, freq="h", tz="UTC")
+    published = pd.Timestamp("2026-01-05T00:00:00Z")
+    event = {"published_at": published, "headline": "Public notice"}
+
+    schedule = prepare_event_schedule([event], index)
+    accepted = schedule.batches[index[0]][0]
+
+    assert accepted is not event
+    assert accepted["published_at"] == "2026-01-05T00:00:00+00:00"
+    assert event["published_at"] is published
+
+
+def test_timestamp_event_reaches_http_provider_and_model_audit(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+    tmp_path: Path,
+) -> None:
+    requests: list[httpx.Request] = []
+    index = pd.date_range("2026-01-05", periods=2, freq="h", tz="UTC")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"actions": [model_action(as_of=index[0])]},
+                                default=str,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    provider = OpenAICompatibleProvider(
+        base_url="http://127.0.0.1:8080/v1",
+        api_key_env=None,
+        model="local-test",
+        timeout_seconds=1.0,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        provider_name="local",
+    )
+    service = ModelRiskService(
+        ModelConfig(mode="local"),
+        [provider],
+        cache_path=tmp_path / "model-cache.jsonl",
+    )
+    data = compact_market_data(index)
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target, target])
+    event = {"published_at": index[0], "headline": "Public notice"}
+
+    result = backtest.run_backtest(
+        data,
+        app_config,
+        events=[event],
+        model_service=service,
+    )
+
+    assert len(requests) == 1
+    request_payload = json.loads(requests[0].content)
+    provider_input = json.loads(request_payload["messages"][1]["content"])
+    assert provider_input["events"][0]["published_at"] == "2026-01-05T00:00:00+00:00"
+    assert result.event_audit.iloc[0]["status"] == "accepted"
+    assert "validated_empty" not in set(result.model_audit["status"])
+    assert {"success", "validated"}.issubset(set(result.model_audit["status"]))
+    assert result.model_actions.iloc[0]["action"] == "reduce_long"
+    assert isinstance(event["published_at"], pd.Timestamp)
+
+
 def test_successful_model_call_has_replayable_safe_audit(
     monkeypatch: pytest.MonkeyPatch,
     app_config: AppConfig,
@@ -984,18 +1361,8 @@ def test_successful_model_call_has_replayable_safe_audit(
             events: list[dict[str, object]],
             candidates: dict[str, str],
             as_of: object,
-        ) -> list[SimpleNamespace]:
-            return [
-                SimpleNamespace(
-                    symbol="BTCUSDT",
-                    action="reduce_long",
-                    event_type="exchange",
-                    severity="high",
-                    confidence=0.9,
-                    valid_until=pd.Timestamp(as_of).to_pydatetime() + timedelta(hours=4),
-                    reason="public risk",
-                )
-            ]
+        ) -> list[dict[str, object]]:
+            return [model_action(as_of=pd.Timestamp(as_of))]
 
     index = pd.date_range("2026-01-05", periods=2, freq="h", tz="UTC")
     data = compact_market_data(index)
@@ -1144,7 +1511,7 @@ def test_invalid_model_item_is_audited_without_sensitive_raw_fields(
     assert audit["model"] == "unknown-model"
     assert audit["prompt_version"] == "unknown-prompt-version"
     assert audit["status"] == "invalid"
-    assert audit["reason"] == "invalid_action"
+    assert audit["reason"] == "schema_validation_failed"
     assert audit["validated_action"] == ""
     assert "MUST_NOT_BE_RECORDED" not in result.model_audit.to_string()
     assert result.model_actions.empty
@@ -1160,18 +1527,10 @@ def test_model_response_is_recorded_and_deterministic(
             events: list[dict[str, object]],
             candidates: dict[str, str],
             as_of: object,
-        ) -> list[SimpleNamespace]:
-            return [
-                SimpleNamespace(
-                    symbol="BTCUSDT",
-                    action="reduce_long",
-                    event_type="exchange",
-                    severity="high",
-                    confidence=0.9,
-                    valid_until=pd.Timestamp(as_of).to_pydatetime() + timedelta(hours=4),
-                    reason="scheduled maintenance",
-                )
-            ]
+        ) -> list[dict[str, object]]:
+            action = model_action(as_of=pd.Timestamp(as_of))
+            action["reason"] = "scheduled maintenance"
+            return [action]
 
     index = pd.date_range("2026-01-05", periods=2, freq="h", tz="UTC")
     data = compact_market_data(index)

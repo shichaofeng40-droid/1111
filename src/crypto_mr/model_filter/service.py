@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from crypto_mr.config import ModelConfig
+from crypto_mr.model_filter.audit import ProviderAttempt
 from crypto_mr.model_filter.providers import (
     PROMPT_VERSION,
     ModelProvider,
@@ -34,6 +35,7 @@ class ModelRiskService:
         self.providers = providers
         self.cache_path = cache_path
         self._batch_results: dict[str, _MemoryCacheEntry] = {}
+        self._attempts: tuple[ProviderAttempt, ...] = ()
 
     def audit_metadata(self) -> dict[str, str]:
         providers = [
@@ -50,13 +52,21 @@ class ModelRiskService:
             "prompt_version": PROMPT_VERSION,
         }
 
+    def attempt_trace(self) -> tuple[ProviderAttempt, ...]:
+        return self._attempts
+
     def evaluate(
         self,
         events: list[dict[str, object]],
         candidates: dict[str, str],
         as_of: datetime,
     ) -> list[RiskAction]:
-        if self.config.mode == "off" or not events:
+        self._attempts = ()
+        if self.config.mode == "off":
+            self._attempts = (ProviderAttempt("service", "none", "skipped", "model_mode_off"),)
+            return []
+        if not events:
+            self._attempts = (ProviderAttempt("service", "none", "skipped", "empty_events"),)
             return []
         try:
             input_hash = event_batch_hash(events)
@@ -73,6 +83,14 @@ class ModelRiskService:
                         as_of,
                     )
                     if filtered:
+                        self._attempts = (
+                            ProviderAttempt(
+                                "cache",
+                                "memory",
+                                "cache",
+                                "memory_cache_hit",
+                            ),
+                        )
                         return filtered
             except TypeError:
                 pass
@@ -83,6 +101,14 @@ class ModelRiskService:
             filtered = self._filter_actions(cached, candidates, as_of)
             if filtered:
                 self._remember(input_hash, cached)
+                self._attempts = (
+                    ProviderAttempt(
+                        "cache",
+                        "disk",
+                        "cache",
+                        "disk_cache_hit",
+                    ),
+                )
                 return filtered
 
         return self._analyze(events, candidates, as_of, input_hash=input_hash)
@@ -95,19 +121,78 @@ class ModelRiskService:
         *,
         input_hash: str | None,
     ) -> list[RiskAction]:
+        attempts: list[ProviderAttempt] = []
         for provider in self.providers:
+            provider_name = _safe_metadata(
+                getattr(provider, "provider_name", None),
+                "unknown-provider",
+            )
+            model_name = _safe_metadata(
+                getattr(provider, "model_name", None),
+                "unknown-model",
+            )
             try:
                 raw = provider.analyze(events)
-                if not isinstance(raw, list):
-                    raise TypeError("provider output must be a list")
-                actions = [RiskAction.model_validate(item) for item in raw]
-                active = self._unexpired(actions, as_of)
-                if input_hash is not None and active:
-                    self._remember(input_hash, active)
-                    self._write_cache(input_hash, active, as_of)
-                return self._filter_actions(actions, candidates, as_of)
-            except Exception:
+            except Exception as exc:
+                attempts.append(
+                    ProviderAttempt(
+                        provider_name,
+                        model_name,
+                        "error",
+                        "provider_error",
+                        type(exc).__name__,
+                    )
+                )
                 continue
+            if not isinstance(raw, list):
+                attempts.append(
+                    ProviderAttempt(
+                        provider_name,
+                        model_name,
+                        "invalid",
+                        "response_not_list",
+                        "TypeError",
+                    )
+                )
+                continue
+            try:
+                actions = [RiskAction.model_validate(item) for item in raw]
+            except Exception as exc:
+                attempts.append(
+                    ProviderAttempt(
+                        provider_name,
+                        model_name,
+                        "invalid",
+                        "schema_validation_failed",
+                        type(exc).__name__,
+                    )
+                )
+                continue
+            attempts.append(
+                ProviderAttempt(
+                    provider_name,
+                    model_name,
+                    "success",
+                    "provider_success",
+                )
+            )
+            self._attempts = tuple(attempts)
+            active = self._unexpired(actions, as_of)
+            if input_hash is not None and active:
+                self._remember(input_hash, active)
+                self._write_cache(input_hash, active, as_of)
+            return self._filter_actions(actions, candidates, as_of)
+        if attempts:
+            self._attempts = tuple(attempts)
+        else:
+            self._attempts = (
+                ProviderAttempt(
+                    "service",
+                    "none",
+                    "error",
+                    "no_provider",
+                ),
+            )
         return []
 
     def _remember(self, input_hash: str, actions: list[RiskAction]) -> None:
