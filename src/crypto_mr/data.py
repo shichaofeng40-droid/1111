@@ -1,5 +1,8 @@
 import hashlib
 import json
+import os
+import re
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -28,6 +31,8 @@ KLINE_MARKET_COLUMNS = ["open", "high", "low", "close", "quote_volume"]
 MARKET_FILES = ("klines.parquet", "funding.parquet")
 BINANCE_FUTURES_URL = "https://fapi.binance.com"
 HOUR_NANOSECONDS = 60 * 60 * 1_000_000_000
+SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]+$")
+MANIFEST_FIELDS = {"symbol", "file", "sha256", "start", "end", "downloaded_at", "rows"}
 
 
 class BinancePublicClient:
@@ -116,7 +121,7 @@ def normalize_klines(rows: list[list[object]]) -> pd.DataFrame:
 
 
 def validate_hourly_frame(frame: pd.DataFrame) -> None:
-    if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.tz is None:
+    if not _has_utc_index(frame):
         raise ValueError("timestamps must be UTC datetimes")
     if not frame.index.is_monotonic_increasing or frame.index.has_duplicates:
         raise ValueError("timestamps must be unique and increasing")
@@ -132,13 +137,63 @@ def validate_hourly_frame(frame: pd.DataFrame) -> None:
 
 def write_parquet_atomic(frame: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    frame.to_parquet(temp)
-    temp.replace(path)
+    descriptor, temp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    os.close(descriptor)
+    temp = Path(temp_name)
+    try:
+        frame.to_parquet(temp)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def read_parquet(path: Path) -> pd.DataFrame:
     return pd.read_parquet(path)
+
+
+def write_market_directory(
+    root: Path,
+    symbol: str,
+    klines: pd.DataFrame,
+    funding: pd.DataFrame,
+    *,
+    downloaded_at: str | pd.Timestamp,
+) -> None:
+    _validate_symbol(symbol)
+    validate_hourly_frame(klines)
+    _require_kline_market_columns(klines, symbol)
+    _validate_funding_frame(funding, symbol)
+    downloaded_at_value = _parse_utc_timestamp(downloaded_at, "downloaded_at")
+
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    symbol_dir = _market_symbol_dir(root, symbol)
+    kline_path = symbol_dir / "klines.parquet"
+    funding_path = symbol_dir / "funding.parquet"
+    write_parquet_atomic(klines, kline_path)
+    write_parquet_atomic(funding, funding_path)
+
+    manifest_path = root / "manifest.json"
+    existing_entries: list[object] = []
+    if manifest_path.exists():
+        existing_entries = list(_read_manifest(manifest_path)["files"])
+    remaining_entries = []
+    for entry in existing_entries:
+        if not isinstance(entry, dict):
+            raise ValueError("market manifest file entries must be objects")
+        if entry.get("symbol") != symbol:
+            remaining_entries.append(entry)
+
+    entries = remaining_entries + [
+        _manifest_entry(symbol, kline_path, klines, downloaded_at_value),
+        _manifest_entry(symbol, funding_path, funding, downloaded_at_value),
+    ]
+    entries.sort(key=lambda entry: (str(entry["symbol"]), str(entry["file"])))
+    manifest_path.write_text(json.dumps({"files": entries}, indent=2) + "\n", encoding="utf-8")
 
 
 def load_market_directory(path: Path) -> MarketData:
@@ -147,25 +202,35 @@ def load_market_directory(path: Path) -> MarketData:
     symbol_files = _verify_manifest_files(root, manifest["files"])
 
     market_frames: dict[str, dict[str, pd.DataFrame]] = {}
+    reference_index: pd.DatetimeIndex | None = None
     for symbol, files in symbol_files.items():
-        klines = read_parquet(files["klines.parquet"])
+        kline_path, kline_entry = files["klines.parquet"]
+        klines = read_parquet(kline_path)
         validate_hourly_frame(klines)
-        missing = set(KLINE_MARKET_COLUMNS).difference(klines.columns)
-        if missing:
-            raise ValueError(f"{symbol} klines missing columns: {', '.join(sorted(missing))}")
+        _require_kline_market_columns(klines, symbol)
+        _verify_frame_metadata(klines, kline_entry)
+        if reference_index is None:
+            reference_index = klines.index
+        elif not reference_index.equals(klines.index):
+            raise ValueError("kline index mismatch between symbols")
 
-        funding = read_parquet(files["funding.parquet"])
+        funding_path, funding_entry = files["funding.parquet"]
+        funding = read_parquet(funding_path)
         _validate_funding_frame(funding, symbol)
+        _verify_frame_metadata(funding, funding_entry)
         market_frames[symbol] = {"klines": klines, "funding": funding}
 
     symbols = sorted(market_frames)
+    kline_panels = {
+        column: pd.concat(
+            {symbol: market_frames[symbol]["klines"][column] for symbol in symbols}, axis=1
+        )
+        for column in KLINE_MARKET_COLUMNS
+    }
+    if any(panel.isna().any().any() for panel in kline_panels.values()):
+        raise ValueError("market panel contains missing values")
     return MarketData(
-        **{
-            column: pd.concat(
-                {symbol: market_frames[symbol]["klines"][column] for symbol in symbols}, axis=1
-            )
-            for column in KLINE_MARKET_COLUMNS
-        },
+        **kline_panels,
         funding_rate=pd.concat(
             {symbol: market_frames[symbol]["funding"]["funding_rate"] for symbol in symbols}, axis=1
         ),
@@ -186,32 +251,26 @@ def _read_manifest(path: Path) -> dict[str, object]:
 
 def _verify_manifest_files(
     root: Path, entries: Iterable[object]
-) -> dict[str, dict[str, Path]]:
-    symbol_files: dict[str, dict[str, Path]] = {}
+) -> dict[str, dict[str, tuple[Path, dict[str, object]]]]:
+    symbol_files: dict[str, dict[str, tuple[Path, dict[str, object]]]] = {}
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("market manifest file entries must be objects")
-        symbol = entry.get("symbol")
-        file_name = entry.get("file")
-        sha256 = entry.get("sha256")
-        if not all(isinstance(value, str) for value in (symbol, file_name, sha256)):
-            raise ValueError("market manifest file entries require symbol, file, and sha256")
-
-        relative_path = Path(file_name)
-        if relative_path.name not in MARKET_FILES or relative_path != Path(symbol) / relative_path.name:
-            raise ValueError("market manifest file path violates directory contract")
-
-        file_path = root / relative_path
+        _validate_manifest_entry(entry)
+        symbol = str(entry["symbol"])
+        file_name = str(entry["file"])
+        file_path = _resolve_market_file(root, symbol, file_name)
         if not file_path.is_file():
             raise ValueError(f"market file is missing: {file_name}")
         actual_sha256 = hashlib.sha256(file_path.read_bytes()).hexdigest()
-        if actual_sha256 != sha256:
+        if actual_sha256 != entry["sha256"]:
             raise ValueError(f"SHA-256 mismatch for {file_name}")
 
         files = symbol_files.setdefault(symbol, {})
-        if relative_path.name in files:
+        name = Path(file_name).name
+        if name in files:
             raise ValueError(f"duplicate manifest entry for {file_name}")
-        files[relative_path.name] = file_path
+        files[name] = (file_path, entry)
 
     if not symbol_files:
         raise ValueError("market manifest contains no files")
@@ -225,7 +284,116 @@ def _verify_manifest_files(
 def _validate_funding_frame(frame: pd.DataFrame, symbol: str) -> None:
     if list(frame.columns) != ["funding_rate"]:
         raise ValueError(f"{symbol} funding must contain only funding_rate")
-    if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.tz is None:
+    if not _has_utc_index(frame):
         raise ValueError(f"{symbol} funding timestamps must be UTC datetimes")
     if not frame.index.is_monotonic_increasing or frame.index.has_duplicates:
         raise ValueError(f"{symbol} funding timestamps must be unique and increasing")
+
+
+def _validate_symbol(symbol: str) -> None:
+    if not isinstance(symbol, str) or not SYMBOL_PATTERN.fullmatch(symbol):
+        raise ValueError("invalid market symbol")
+
+
+def _has_utc_index(frame: pd.DataFrame) -> bool:
+    return isinstance(frame.index, pd.DatetimeIndex) and str(frame.index.tz) == "UTC"
+
+
+def _require_kline_market_columns(frame: pd.DataFrame, symbol: str) -> None:
+    missing = set(KLINE_MARKET_COLUMNS).difference(frame.columns)
+    if missing:
+        raise ValueError(f"{symbol} klines missing columns: {', '.join(sorted(missing))}")
+
+
+def _manifest_entry(
+    symbol: str, path: Path, frame: pd.DataFrame, downloaded_at: pd.Timestamp
+) -> dict[str, object]:
+    start, end = _frame_bounds(frame)
+    return {
+        "symbol": symbol,
+        "file": f"{symbol}/{path.name}",
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "start": start,
+        "end": end,
+        "downloaded_at": _format_utc_timestamp(downloaded_at),
+        "rows": len(frame),
+    }
+
+
+def _validate_manifest_entry(entry: dict[str, object]) -> None:
+    if set(entry) != MANIFEST_FIELDS:
+        raise ValueError("market manifest file entries require complete metadata")
+    symbol = entry["symbol"]
+    file_name = entry["file"]
+    sha256 = entry["sha256"]
+    if not all(isinstance(value, str) for value in (symbol, file_name, sha256)):
+        raise ValueError("market manifest file entries require symbol, file, and sha256")
+    _validate_symbol(symbol)
+    if len(sha256) != 64 or any(character not in "0123456789abcdef" for character in sha256):
+        raise ValueError("market manifest SHA-256 is invalid")
+    if not isinstance(entry["rows"], int) or isinstance(entry["rows"], bool) or entry["rows"] < 0:
+        raise ValueError("market manifest rows must be a non-negative integer")
+    for field in ("start", "end"):
+        value = entry[field]
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"market manifest {field} must be a UTC timestamp or null")
+        if value is not None:
+            _parse_utc_timestamp(value, field)
+    _parse_utc_timestamp(entry["downloaded_at"], "downloaded_at")
+
+
+def _resolve_market_file(root: Path, symbol: str, file_name: str) -> Path:
+    relative_path = Path(file_name)
+    expected_name = relative_path.name
+    expected_path = f"{symbol}/{expected_name}"
+    if (
+        relative_path.is_absolute()
+        or ".." in relative_path.parts
+        or expected_name not in MARKET_FILES
+        or file_name != expected_path
+    ):
+        raise ValueError("market manifest file path violates directory contract")
+
+    resolved_root = root.resolve()
+    symbol_dir = _market_symbol_dir(resolved_root, symbol)
+    file_path = (resolved_root / relative_path).resolve()
+    if not file_path.is_relative_to(symbol_dir):
+        raise ValueError("market file must resolve within symbol directory")
+    return file_path
+
+
+def _market_symbol_dir(root: Path, symbol: str) -> Path:
+    resolved_root = root.resolve()
+    symbol_dir = resolved_root / symbol
+    if not symbol_dir.resolve().is_relative_to(resolved_root):
+        raise ValueError("market symbol directory must resolve within root")
+    return symbol_dir
+
+
+def _verify_frame_metadata(frame: pd.DataFrame, entry: dict[str, object]) -> None:
+    start, end = _frame_bounds(frame)
+    if entry["rows"] != len(frame) or entry["start"] != start or entry["end"] != end:
+        raise ValueError("manifest metadata mismatch for market file")
+
+
+def _frame_bounds(frame: pd.DataFrame) -> tuple[str | None, str | None]:
+    if frame.empty:
+        return None, None
+    return _format_utc_timestamp(frame.index[0]), _format_utc_timestamp(frame.index[-1])
+
+
+def _parse_utc_timestamp(value: object, field: str) -> pd.Timestamp:
+    if not isinstance(value, (str, pd.Timestamp)):
+        raise ValueError(f"market manifest {field} must be a UTC timestamp")
+    try:
+        timestamp = pd.Timestamp(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"market manifest {field} must be a UTC timestamp") from error
+    if str(timestamp.tz) != "UTC":
+        raise ValueError(f"market manifest {field} must be a UTC timestamp")
+    return timestamp
+
+
+def _format_utc_timestamp(value: pd.Timestamp) -> str:
+    timestamp = _parse_utc_timestamp(value, "timestamp")
+    return timestamp.isoformat().replace("+00:00", "Z")
