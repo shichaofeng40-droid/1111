@@ -87,7 +87,7 @@ crypto-mr download \
   --output data/raw
 ```
 
-下载命令只使用 Binance 公共 `klines` 和 `fundingRate` 接口，不读取 Binance API key。每个标的写入原子 Parquet 文件，根目录的 `manifest.json` 记录文件哈希、时间范围、行数和统一的 UTC 下载时间。后续研究命令会重新核对 manifest、SHA-256 和时间索引。
+下载命令只使用 Binance 公共 `klines` 和 `fundingRate` 接口，不读取 Binance API key。每个标的写入原子 Parquet 文件，根目录的 `manifest.json` 记录文件哈希、时间范围、行数和统一的 UTC 下载时间。每个标的必须从 `start` 到 `end - 1h` 形成无缺失、无重复的连续小时 K 线；后续研究命令会重新核对 manifest、SHA-256 和时间索引。
 
 输出目录必须不存在或为空。任一标的下载失败、返回空 K 线、时间越界或面板不对齐时，命令返回非零状态，不会留下看似完整的数据目录。
 
@@ -128,9 +128,9 @@ DASHSCOPE_API_KEY
 OPENAI_API_KEY
 ```
 
-配置选择 `openai` 时，GPT 只作为研究对照。密钥不写入 YAML、结果目录或模型审计。没有新事件时，系统不会为了“保持智能”而反复调用 API；仍在 `valid_until` 内的安全动作会从本地状态继续生效。
+配置选择 `openai` 时，GPT 只作为研究对照。密钥不写入 YAML、结果目录、模型审计或模型缓存。provider 返回的自由文本理由不会发布，只在 `model_actions.csv` 和缓存中保留带固定前缀的 SHA-256 指纹。缓存位于输出目录同级的 `.crypto-mr-cache/model_cache.jsonl`，可供多个研究运行复用，但不属于任何已发布结果目录。没有新事件时，系统不会为了“保持智能”而反复调用 API；仍在 `valid_until` 内的安全动作会从本地状态继续生效。
 
-事件文件采用 JSONL，每个非空行必须是一个 JSON object。事件发布时间还会在回测事件排程层重新验证，晚于当前时点的事件不能影响决策。
+事件文件采用严格 JSONL，每个非空行必须是一个 JSON object，`NaN`、`Infinity` 和 `-Infinity` 会被拒绝。事件发布时间还会在回测事件排程层重新验证，晚于当前时点的事件不能影响决策。
 
 ### 本地模型
 
@@ -159,7 +159,7 @@ crypto-mr walk-forward \
   --model-mode off
 ```
 
-当前 walk-forward 明确只接受 `off`。传入 `cloud` 或 `local` 会报错，避免把未纳入历史事件的数据静默忽略。
+当前 walk-forward 明确只接受有效模式 `off`。省略参数时沿用 YAML 配置；若配置为 `cloud` 或 `local`，命令会明确报错。显式传入 `--model-mode off` 可以只为本次运行覆盖配置，避免把未纳入历史事件的数据静默忽略。
 
 评估采用：
 

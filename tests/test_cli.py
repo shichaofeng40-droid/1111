@@ -1,5 +1,7 @@
 import hashlib
 import json
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from crypto_mr.baselines import BASELINES
 from crypto_mr.config import load_config
 from crypto_mr.data import load_market_directory, write_market_directory
 from crypto_mr.metrics import compute_metrics
+from crypto_mr.model_audit import model_actions
 from crypto_mr.types import BacktestResult, MarketData
 from crypto_mr.walk_forward import (
     CandidateEvaluation,
@@ -120,6 +123,40 @@ def test_help_lists_all_research_commands(capsys: pytest.CaptureFixture[str]) ->
     assert "walk-forward" in output
 
 
+def test_cli_import_does_not_load_scientific_or_business_modules() -> None:
+    script = """
+import json
+import sys
+import crypto_mr.cli as cli
+
+parser = cli._parser()
+print(json.dumps({
+    "prog": parser.prog,
+    "pandas": "pandas" in sys.modules,
+    "numpy": "numpy" in sys.modules,
+    "backtest": "crypto_mr.backtest" in sys.modules,
+    "model_filter": "crypto_mr.model_filter" in sys.modules,
+}))
+"""
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert json.loads(completed.stdout) == {
+        "prog": "crypto-mr",
+        "pandas": False,
+        "numpy": False,
+        "backtest": False,
+        "model_filter": False,
+    }
+
+
 def test_backtest_command_writes_complete_auditable_outputs_without_model_calls(
     tmp_path: Path,
     cli_market_directory: Path,
@@ -130,8 +167,8 @@ def test_backtest_command_writes_complete_auditable_outputs_without_model_calls(
     def forbidden(*args: object, **kwargs: object) -> object:
         raise AssertionError("off mode must not create a model provider or service")
 
-    monkeypatch.setattr(cli, "create_providers", forbidden)
-    monkeypatch.setattr(cli, "ModelRiskService", forbidden)
+    monkeypatch.setattr("crypto_mr.model_filter.providers.create_providers", forbidden)
+    monkeypatch.setattr("crypto_mr.model_filter.ModelRiskService", forbidden)
     output = tmp_path / "backtest-run"
 
     exit_code = cli.main(
@@ -270,6 +307,20 @@ def test_backtest_rejects_non_object_jsonl_event(
     assert "JSON object" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_events_jsonl_rejects_nonstandard_numeric_constants(
+    tmp_path: Path,
+    constant: str,
+) -> None:
+    from crypto_mr.cli import _load_events
+
+    events = tmp_path / "events.jsonl"
+    events.write_text(f'{{"value":{constant}}}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="非法 JSON 常量"):
+        _load_events(events)
+
+
 def test_backtest_cloud_and_local_modes_build_services_without_mutating_config(
     tmp_path: Path,
     cli_market_directory: Path,
@@ -312,9 +363,12 @@ def test_backtest_cloud_and_local_modes_build_services_without_mutating_config(
         runs.append((resolved_config.model.mode, events, model_service))
         return cli_backtest_result
 
-    monkeypatch.setattr(cli, "create_providers", fake_create_providers)
-    monkeypatch.setattr(cli, "ModelRiskService", FakeService)
-    monkeypatch.setattr(cli, "run_backtest", fake_run_backtest)
+    monkeypatch.setattr(
+        "crypto_mr.model_filter.providers.create_providers",
+        fake_create_providers,
+    )
+    monkeypatch.setattr("crypto_mr.model_filter.ModelRiskService", FakeService)
+    monkeypatch.setattr("crypto_mr.backtest.run_backtest", fake_run_backtest)
     events = tmp_path / "events.jsonl"
     events.write_text(
         '{"published_at":"2026-01-06T01:00:00Z","title":"event"}\n',
@@ -357,6 +411,140 @@ def test_backtest_cloud_and_local_modes_build_services_without_mutating_config(
     )
     assert [service for _, _, service in runs] == services
     assert CONFIG_PATH.read_bytes() == source_config
+
+
+def test_model_reason_and_cache_never_publish_provider_free_text_or_secrets(
+    tmp_path: Path,
+    cli_market_directory: Path,
+    cli_backtest_result: BacktestResult,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import crypto_mr.cli as cli
+
+    event_sentinel = "PRIVATE_EVENT_BODY_NEVER_PUBLISH"
+    api_key_sentinel = "API_KEY_VALUE_NEVER_PUBLISH"
+    secret_sentinel = "SECRET_VALUE_NEVER_PUBLISH"
+    echoed_reason = "|".join((event_sentinel, api_key_sentinel, secret_sentinel))
+
+    class EchoProvider:
+        provider_name = "echo-provider"
+        model_name = "echo-model"
+        prompt_version = "echo-v1"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            self.calls += 1
+            event = events[0]
+            return [
+                {
+                    "symbol": "BTCUSDT",
+                    "action": "reduce_long",
+                    "event_type": "exchange",
+                    "severity": "high",
+                    "confidence": 0.9,
+                    "valid_until": "2026-01-08T00:00:00Z",
+                    "reason": "|".join(
+                        (
+                            str(event["headline"]),
+                            str(event["api_key"]),
+                            str(event["secret"]),
+                        )
+                    ),
+                }
+            ]
+
+    provider = EchoProvider()
+
+    def fake_create_providers(*args: object, **kwargs: object) -> list[object]:
+        return [provider]
+
+    def fake_run_backtest(
+        market_data: object,
+        resolved_config: object,
+        *,
+        events: list[dict[str, object]],
+        model_service: object,
+    ) -> BacktestResult:
+        timestamp = cli_backtest_result.equity.index[0]
+        actions, action_rows, audit_rows = model_actions(
+            events,
+            {"BTCUSDT": "long"},
+            timestamp,
+            model_service,
+        )
+        assert actions == {"BTCUSDT": "reduce_long"}
+        return replace(
+            cli_backtest_result,
+            model_actions=pd.DataFrame(action_rows),
+            model_audit=pd.DataFrame(audit_rows),
+        )
+
+    monkeypatch.setattr(
+        "crypto_mr.model_filter.providers.create_providers",
+        fake_create_providers,
+    )
+    monkeypatch.setattr("crypto_mr.backtest.run_backtest", fake_run_backtest)
+    events = tmp_path / "events.jsonl"
+    events.write_text(
+        json.dumps(
+            {
+                "published_at": "2026-01-06T00:00:00Z",
+                "headline": event_sentinel,
+                "api_key": api_key_sentinel,
+                "secret": secret_sentinel,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    outputs = [tmp_path / "run-one", tmp_path / "run-two"]
+    for output in outputs:
+        assert (
+            cli.main(
+                [
+                    "backtest",
+                    "--config",
+                    str(CONFIG_PATH),
+                    "--data",
+                    str(cli_market_directory),
+                    "--events",
+                    str(events),
+                    "--output",
+                    str(output),
+                    "--model-mode",
+                    "cloud",
+                ]
+            )
+            == 0
+        )
+
+    expected_reason = (
+        "provider_reason_sha256:" + hashlib.sha256(echoed_reason.encode("utf-8")).hexdigest()
+    )
+    action_reasons: list[str] = []
+    for output in outputs:
+        actions = pd.read_csv(output / "model_actions.csv")
+        audit = pd.read_csv(output / "model_audit.csv")
+        assert not actions.empty
+        assert not audit.empty
+        action_reasons.append(str(actions.iloc[0]["reason"]))
+        published = b"\n".join(
+            path.read_bytes() for path in sorted(output.rglob("*")) if path.is_file()
+        )
+        for sentinel in (event_sentinel, api_key_sentinel, secret_sentinel):
+            assert sentinel.encode("utf-8") not in published
+        assert not (output / "model_cache.jsonl").exists()
+
+    cache_path = tmp_path / ".crypto-mr-cache" / "model_cache.jsonl"
+    assert cache_path.is_file()
+    cache_bytes = cache_path.read_bytes()
+    for sentinel in (event_sentinel, api_key_sentinel, secret_sentinel):
+        assert sentinel.encode("utf-8") not in cache_bytes
+    assert action_reasons == [expected_reason, expected_reason]
+    assert provider.calls == 1
 
 
 def test_download_uses_only_public_client_and_builds_verified_market_directory(
@@ -414,7 +602,7 @@ def test_download_uses_only_public_client_and_builds_verified_market_directory(
             )
             return pd.DataFrame({"funding_rate": [0.0001, 0.0002, 0.0001]}, index=index)
 
-    monkeypatch.setattr(cli, "BinancePublicClient", FakePublicClient)
+    monkeypatch.setattr("crypto_mr.data.BinancePublicClient", FakePublicClient)
     output = tmp_path / "download"
     output.mkdir()
 
@@ -449,6 +637,72 @@ def test_download_uses_only_public_client_and_builds_verified_market_directory(
     assert tuple(loaded.close.columns) == tuple(sorted(DOWNLOAD_SYMBOLS))
 
 
+@pytest.mark.parametrize("missing_hour", ["leading", "trailing", "interior"])
+def test_download_rejects_incomplete_hourly_coverage_without_publishing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_hour: str,
+) -> None:
+    import crypto_mr.cli as cli
+
+    class PartialPublicClient:
+        def fetch_klines(
+            self,
+            symbol: str,
+            start_ms: int,
+            end_ms: int,
+            interval: str = "1h",
+        ) -> pd.DataFrame:
+            index = pd.date_range(
+                pd.Timestamp(start_ms, unit="ms", tz="UTC"),
+                pd.Timestamp(end_ms, unit="ms", tz="UTC"),
+                freq="h",
+                inclusive="left",
+                name="timestamp",
+            )
+            position = 0 if missing_hour == "leading" else -1 if missing_hour == "trailing" else 12
+            index = index.delete(position)
+            values = np.arange(len(index), dtype=float) + 100.0
+            return pd.DataFrame(
+                {
+                    "open": values,
+                    "high": values + 1.0,
+                    "low": values - 1.0,
+                    "close": values + 0.5,
+                    "volume": np.ones(len(index)),
+                    "quote_volume": np.full(len(index), 100_000_000.0),
+                    "trades": np.full(len(index), 10),
+                },
+                index=index,
+            )
+
+        def fetch_funding(self, *args: object, **kwargs: object) -> pd.DataFrame:
+            return pd.DataFrame(
+                columns=["funding_rate"],
+                index=pd.DatetimeIndex([], tz="UTC", name="timestamp"),
+            )
+
+    monkeypatch.setattr("crypto_mr.data.BinancePublicClient", PartialPublicClient)
+    output = tmp_path / missing_hour
+
+    exit_code = cli.main(
+        [
+            "download",
+            "--config",
+            str(CONFIG_PATH),
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-01-02",
+            "--output",
+            str(output),
+        ]
+    )
+
+    assert exit_code != 0
+    assert not output.exists()
+
+
 def test_download_rejects_empty_klines_without_complete_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -466,7 +720,7 @@ def test_download_rejects_empty_klines_without_complete_output(
         def fetch_funding(self, *args: object, **kwargs: object) -> pd.DataFrame:
             raise AssertionError("funding should not be fetched after empty klines")
 
-    monkeypatch.setattr(cli, "BinancePublicClient", EmptyPublicClient)
+    monkeypatch.setattr("crypto_mr.data.BinancePublicClient", EmptyPublicClient)
     output = tmp_path / "download"
     output.mkdir()
 
@@ -510,7 +764,7 @@ def test_download_rejects_invalid_or_non_increasing_dates_before_network(
     def forbidden() -> object:
         raise AssertionError("invalid dates must fail before creating a client")
 
-    monkeypatch.setattr(cli, "BinancePublicClient", forbidden)
+    monkeypatch.setattr("crypto_mr.data.BinancePublicClient", forbidden)
 
     assert (
         cli.main(
@@ -601,8 +855,8 @@ def test_walk_forward_writes_final_period_baselines_and_json_safe_research_outpu
             for name in BASELINES
         }
 
-    monkeypatch.setattr(cli, "run_walk_forward", fake_walk_forward)
-    monkeypatch.setattr(cli, "run_baselines", fake_baselines)
+    monkeypatch.setattr("crypto_mr.walk_forward.run_walk_forward", fake_walk_forward)
+    monkeypatch.setattr("crypto_mr.baselines.run_baselines", fake_baselines)
     output = tmp_path / "walk-forward"
 
     exit_code = cli.main(
@@ -656,6 +910,37 @@ def test_walk_forward_writes_final_period_baselines_and_json_safe_research_outpu
     }
 
 
+def test_walk_forward_omitted_mode_respects_cloud_config(
+    tmp_path: Path,
+    cli_market_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import crypto_mr.cli as cli
+
+    def forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError("cloud config must be rejected before walk-forward")
+
+    monkeypatch.setattr("crypto_mr.walk_forward.run_walk_forward", forbidden)
+    output = tmp_path / "walk-forward"
+
+    exit_code = cli.main(
+        [
+            "walk-forward",
+            "--config",
+            str(CONFIG_PATH),
+            "--data",
+            str(cli_market_directory),
+            "--output",
+            str(output),
+        ]
+    )
+
+    assert exit_code != 0
+    assert not output.exists()
+    assert "effective model mode" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("mode", ["cloud", "local"])
 def test_walk_forward_rejects_unsupported_model_modes(
     tmp_path: Path,
@@ -669,7 +954,7 @@ def test_walk_forward_rejects_unsupported_model_modes(
     def forbidden(*args: object, **kwargs: object) -> object:
         raise AssertionError("unsupported model mode must fail before walk-forward")
 
-    monkeypatch.setattr(cli, "run_walk_forward", forbidden)
+    monkeypatch.setattr("crypto_mr.walk_forward.run_walk_forward", forbidden)
     output = tmp_path / mode
 
     exit_code = cli.main(

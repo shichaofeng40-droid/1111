@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -8,32 +10,14 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import httpx
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
-from crypto_mr.artifacts import (
-    AtomicOutputDirectory,
-    json_ready,
-    write_backtest_artifacts,
-    write_frame,
-    write_json,
-    write_yaml,
-)
-from crypto_mr.backtest import run_backtest
-from crypto_mr.baselines import BASELINES, run_baselines
-from crypto_mr.config import AppConfig, load_config
-from crypto_mr.data import (
-    BinancePublicClient,
-    load_market_directory,
-    validate_hourly_frame,
-    write_market_directory,
-)
-from crypto_mr.metrics import compute_metrics
-from crypto_mr.model_filter import ModelRiskService
-from crypto_mr.model_filter.providers import create_providers
-from crypto_mr.types import MarketData
-from crypto_mr.walk_forward import WalkForwardResult, run_walk_forward
+    from crypto_mr.config import AppConfig
+    from crypto_mr.types import MarketData
+    from crypto_mr.walk_forward import WalkForwardResult
 
 
 MODEL_MODES = ("off", "cloud", "local")
@@ -59,7 +43,7 @@ def _parser() -> argparse.ArgumentParser:
     backtest.set_defaults(handler=_backtest)
 
     walk_forward = commands.add_parser("walk-forward", help="运行滚动样本外评估")
-    _add_research_arguments(walk_forward, default_model_mode="off")
+    _add_research_arguments(walk_forward, default_model_mode=None)
     walk_forward.set_defaults(handler=_walk_forward)
     return parser
 
@@ -68,7 +52,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return int(args.handler(args))
-    except (OSError, ValueError, RuntimeError, TypeError, httpx.HTTPError) as error:
+    except Exception as error:
         print(f"错误: {error}", file=sys.stderr)
         return 1
 
@@ -89,6 +73,17 @@ def _add_research_arguments(
 
 
 def _download(args: argparse.Namespace) -> int:
+    import pandas as pd
+
+    from crypto_mr.artifacts import AtomicOutputDirectory
+    from crypto_mr.config import load_config
+    from crypto_mr.data import (
+        BinancePublicClient,
+        load_market_directory,
+        validate_hourly_frame,
+        write_market_directory,
+    )
+
     start = _utc_date(args.start, "start")
     end = _utc_date(args.end, "end")
     if start >= end:
@@ -115,7 +110,7 @@ def _download(args: argparse.Namespace) -> int:
             if klines.empty:
                 raise ValueError(f"{symbol} kline download is empty")
             validate_hourly_frame(klines)
-            _validate_download_bounds(klines.index, start, end, f"{symbol} klines")
+            _validate_hourly_coverage(klines.index, start, end, f"{symbol} klines")
             if expected_index is None:
                 expected_index = klines.index
             elif not expected_index.equals(klines.index):
@@ -138,6 +133,17 @@ def _download(args: argparse.Namespace) -> int:
 
 
 def _backtest(args: argparse.Namespace) -> int:
+    from crypto_mr.artifacts import (
+        AtomicOutputDirectory,
+        write_backtest_artifacts,
+        write_json,
+        write_yaml,
+    )
+    from crypto_mr.backtest import run_backtest
+    from crypto_mr.data import load_market_directory
+    from crypto_mr.model_filter import ModelRiskService
+    from crypto_mr.model_filter.providers import create_providers
+
     config = _resolved_config(args.config, args.model_mode)
     events = _load_events(args.events)
     transaction = AtomicOutputDirectory(args.output)
@@ -149,7 +155,7 @@ def _backtest(args: argparse.Namespace) -> int:
             model_service = ModelRiskService(
                 config.model,
                 providers,
-                cache_path=temporary / "model_cache.jsonl",
+                cache_path=_model_cache_path(args.output),
             )
         result = run_backtest(
             market_data,
@@ -174,12 +180,17 @@ def _backtest(args: argparse.Namespace) -> int:
 
 
 def _walk_forward(args: argparse.Namespace) -> int:
-    mode = args.model_mode or "off"
-    if mode != "off":
+    from crypto_mr.artifacts import AtomicOutputDirectory, write_json, write_yaml
+    from crypto_mr.baselines import run_baselines
+    from crypto_mr.data import load_market_directory
+    from crypto_mr.walk_forward import run_walk_forward
+
+    config = _resolved_config(args.config, args.model_mode)
+    if config.model.mode != "off":
         raise ValueError(
-            "walk-forward 当前不接受事件模型；请使用 --model-mode off，避免静默忽略模型"
+            "walk-forward effective model mode 必须为 off；"
+            "当前不接受事件模型，可显式使用 --model-mode off 覆盖研究配置"
         )
-    config = _resolved_config(args.config, mode)
     transaction = AtomicOutputDirectory(args.output)
     with transaction as temporary:
         market_data = load_market_directory(args.data)
@@ -212,7 +223,7 @@ def _walk_forward(args: argparse.Namespace) -> int:
                 **_run_manifest(
                     command="walk-forward",
                     data_path=args.data,
-                    model_mode=mode,
+                    model_mode=config.model.mode,
                     terminal=_terminal_manifest(result.final_test_result),
                 ),
                 "baseline_period": {
@@ -234,6 +245,16 @@ def _write_walk_forward_artifacts(
     baselines: dict[str, object],
     final_market: MarketData,
 ) -> None:
+    import pandas as pd
+
+    from crypto_mr.artifacts import (
+        write_backtest_artifacts,
+        write_frame,
+        write_json,
+    )
+    from crypto_mr.baselines import BASELINES
+    from crypto_mr.metrics import compute_metrics
+
     split_rows: list[dict[str, object]] = []
     candidate_rows: list[dict[str, object]] = []
     stability_rows: list[dict[str, object]] = []
@@ -292,6 +313,8 @@ def _write_walk_forward_artifacts(
 
 
 def _resolved_config(path: Path, model_mode: str | None) -> AppConfig:
+    from crypto_mr.config import load_config
+
     config = load_config(path)
     if model_mode is None:
         return config
@@ -313,6 +336,8 @@ def _download_symbols(config: AppConfig) -> tuple[str, ...]:
 
 
 def _utc_date(value: str, field: str) -> pd.Timestamp:
+    import pandas as pd
+
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) is None:
         raise ValueError(f"{field} 必须严格使用 YYYY-MM-DD")
     try:
@@ -328,13 +353,38 @@ def _validate_download_bounds(
     end: pd.Timestamp,
     label: str,
 ) -> None:
+    import pandas as pd
+
     if not isinstance(index, pd.DatetimeIndex) or str(index.tz) != "UTC":
         raise ValueError(f"{label} timestamps must be UTC")
     if not index.empty and ((index < start).any() or (index >= end).any()):
         raise ValueError(f"{label} violates the end-exclusive download range")
 
 
+def _validate_hourly_coverage(
+    index: pd.DatetimeIndex,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    label: str,
+) -> None:
+    import pandas as pd
+
+    if not isinstance(index, pd.DatetimeIndex) or str(index.tz) != "UTC":
+        raise ValueError(f"{label} timestamps must be UTC")
+    expected = pd.date_range(
+        start,
+        end,
+        freq="h",
+        inclusive="left",
+        name=index.name,
+    )
+    if not index.equals(expected):
+        raise ValueError(f"{label} must exactly cover [start, end) with contiguous hourly bars")
+
+
 def _retry_public_fetch(operation: Callable[[], pd.DataFrame]) -> pd.DataFrame:
+    import httpx
+
     for attempt in range(2):
         try:
             return operation()
@@ -353,7 +403,13 @@ def _load_events(path: Path | None) -> list[dict[str, object]]:
         if not line.strip():
             continue
         try:
-            value = json.loads(line)
+            value = json.loads(
+                line,
+                parse_constant=lambda constant: _reject_json_constant(
+                    constant,
+                    line_number,
+                ),
+            )
         except json.JSONDecodeError as error:
             raise ValueError(f"events JSONL 第 {line_number} 行不是有效 JSON") from error
         if not isinstance(value, dict):
@@ -362,11 +418,17 @@ def _load_events(path: Path | None) -> list[dict[str, object]]:
     return events
 
 
+def _reject_json_constant(constant: str, line_number: int) -> None:
+    raise ValueError(f"events JSONL 第 {line_number} 行包含非法 JSON 常量: {constant}")
+
+
 def _slice_market_data(
     market_data: MarketData,
     start: pd.Timestamp,
     end: pd.Timestamp,
 ) -> MarketData:
+    from crypto_mr.types import MarketData
+
     fields = {}
     for name in (
         "open",
@@ -388,6 +450,8 @@ def _run_manifest(
     model_mode: str,
     terminal: dict[str, object],
 ) -> dict[str, object]:
+    import pandas as pd
+
     return {
         "created_at": pd.Timestamp.now(tz="UTC").isoformat(),
         "command": command,
@@ -400,6 +464,8 @@ def _run_manifest(
 
 
 def _terminal_manifest(result: object) -> dict[str, object]:
+    import pandas as pd
+
     timestamp = getattr(result, "termination_timestamp", None)
     return {
         "status": getattr(result, "status", "unknown"),
@@ -437,10 +503,16 @@ def _sha256(path: Path) -> str:
 
 
 def _csv_value(value: object) -> object:
+    from crypto_mr.artifacts import json_ready
+
     ready = json_ready(value)
     if isinstance(ready, (dict, list)):
         return json.dumps(ready, ensure_ascii=False, sort_keys=True, allow_nan=False)
     return ready
+
+
+def _model_cache_path(output: Path) -> Path:
+    return output.parent / ".crypto-mr-cache" / "model_cache.jsonl"
 
 
 if __name__ == "__main__":
