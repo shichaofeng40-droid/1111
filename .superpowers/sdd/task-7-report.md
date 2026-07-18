@@ -2,7 +2,7 @@
 
 ## TDD Record
 
-All three review rounds were implemented test-first. Failing regressions were
+All four review rounds were implemented test-first. Failing regressions were
 observed before production changes for bankruptcy and intrabar adverse equity,
 held-position missing prices, rejected flat-candidate orders, next-open exits
 after universe removal, future events, result accounting ledgers, external
@@ -16,6 +16,12 @@ expired, wrong-direction, and unknown-symbol actions were applied; provider
 failures had no trace; raw action text exposed symbol/action values; accepted
 events reused the caller object; and a `pd.Timestamp` event never reached the
 real HTTP provider.
+
+The fourth-round RED run proved that risk actions disappeared after their event
+hour, gap protection therefore failed on the next following hour, real service
+filtering hid expired/unknown/wrong-direction actions from the outer audit,
+DeepSeek exposed only a composite wrapper model, and memory/disk cache hits lost
+the provider, model, and prompt version that produced the result.
 
 ## Implemented
 
@@ -49,6 +55,23 @@ real HTTP provider.
   retains prior failures and the final provider; memory and disk cache hits
   produce explicit cache traces. The outer audit consumes this trace without
   adding a duplicate `validated_empty` row.
+- Schema-valid risk actions remain active at every decision timestamp while
+  `valid_until > as_of`, including hours with no new events. Active replay never
+  calls a provider; an action is exposed once at expiry so the outer audit
+  records `action_expired`, then it is removed. A newer event batch
+  deterministically replaces the same symbol's active action.
+- `evaluate()` retains its candidate-filtered Task 6 contract.
+  `evaluate_for_audit()` returns complete schema-valid provider, memory-cache,
+  disk-cache, and active results so the backtest alone audits expiry, unknown
+  symbols, and direction mismatches.
+- DeepSeek Flash and reviewer calls each emit their own safe trace. Routine
+  events record only Flash; major or low-confidence events retain Flash followed
+  by reviewer, and reviewer failure retains both before fallback. Cache records
+  persist the actual result provider/model/prompt version and mark memory versus
+  disk only in the cache-hit reason.
+- New cache records use strict provenance fields. Legacy three-field JSONL
+  records remain readable with explicit unknown provenance, while unexpected
+  top-level or nested fields are rejected.
 - Every service result is revalidated through the full `RiskAction` schema at
   the outer boundary. Expired, missing-field, unknown-symbol, and
   wrong-direction actions are audited but never applied.
@@ -67,14 +90,15 @@ real HTTP provider.
 
 ## Verification
 
-- `.venv/bin/python -m pytest tests/test_backtest.py tests/test_backtest_universe.py tests/test_model_filter.py -q`
-  - `129 passed in 156.19s`
+- `.venv/bin/python -m pytest -q tests/test_model_filter.py tests/test_backtest.py tests/test_backtest_universe.py`
+  - `145 passed in 169.83s`
 - `.venv/bin/python -m pytest -q`
-  - `230 passed in 308.02s`
-- `.venv/bin/ruff check src tests`
+  - `246 passed in 305.44s`
+- `.venv/bin/python -m ruff check src tests`
   - `All checks passed!`
-- `.venv/bin/ruff format --check` on all Task 7 changed Python files
-  - all files formatted
+- `.venv/bin/python -m ruff format --check` on all fourth-round changed Python
+  files
+  - `10 files already formatted`
 - `git diff --check`
   - no whitespace errors
 
@@ -87,7 +111,11 @@ real HTTP provider.
 - `src/crypto_mr/execution.py`
 - `src/crypto_mr/model_action_validation.py`
 - `src/crypto_mr/model_audit.py`
+- `src/crypto_mr/model_filter/active_actions.py`
 - `src/crypto_mr/model_filter/audit.py`
+- `src/crypto_mr/model_filter/cache.py`
+- `src/crypto_mr/model_filter/evaluation.py`
+- `src/crypto_mr/model_filter/provider_evaluation.py`
 - `src/crypto_mr/model_filter/providers.py`
 - `src/crypto_mr/model_filter/service.py`
 - `src/crypto_mr/types.py`

@@ -63,14 +63,19 @@ def model_actions(
     list[dict[str, object]],
     list[dict[str, object]],
 ]:
-    if not events or model_service is None:
+    if model_service is None:
+        return {}, [], []
+    audit_evaluator = getattr(model_service, "evaluate_for_audit", None)
+    uses_audit_evaluator = callable(audit_evaluator)
+    if not events and not uses_audit_evaluator:
         return {}, [], []
     candidates = {symbol: side for symbol, side in intents.items() if side != "flat"}
     metadata = _model_metadata(model_service)
     input_hash = model_input_hash(events, candidates, timestamp)
     started_at = time.monotonic()
     try:
-        evaluated = model_service.evaluate(events, candidates, timestamp.to_pydatetime())
+        evaluator = audit_evaluator if uses_audit_evaluator else model_service.evaluate
+        evaluated = evaluator(events, candidates, timestamp.to_pydatetime())
     except Exception as exc:
         latency_ms = max(0.0, (time.monotonic() - started_at) * 1_000.0)
         return (
@@ -125,6 +130,8 @@ def model_actions(
     if not evaluated:
         if trace_rows:
             return {}, [], trace_rows
+        if not events and uses_audit_evaluator:
+            return {}, [], []
         return (
             {},
             [],
@@ -287,7 +294,7 @@ def _attempt_audit_rows(
         attempt_metadata = {
             "provider": attempt.provider,
             "model": attempt.model,
-            "prompt_version": metadata["prompt_version"],
+            "prompt_version": attempt.prompt_version,
         }
         rows.append(
             _model_audit_row(
@@ -310,12 +317,15 @@ def _result_metadata(
     trace_rows: Sequence[Mapping[str, object]],
 ) -> dict[str, str]:
     for row in reversed(trace_rows):
-        if row.get("status") not in {"success", "cache"}:
+        if row.get("status") not in {"success", "cache", "active"}:
             continue
         return {
             "provider": _safe_metadata(row.get("provider"), fallback["provider"]),
             "model": _safe_metadata(row.get("model"), fallback["model"]),
-            "prompt_version": fallback["prompt_version"],
+            "prompt_version": _safe_metadata(
+                row.get("prompt_version"),
+                fallback["prompt_version"],
+            ),
         }
     return dict(fallback)
 

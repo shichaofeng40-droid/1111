@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -14,7 +14,7 @@ from crypto_mr.model_filter.providers import (
     public_events,
 )
 from crypto_mr.model_filter.schema import RiskAction
-from crypto_mr.model_filter.service import ModelRiskService
+from crypto_mr.model_filter.service import ModelRiskService, event_batch_hash
 
 
 AS_OF = datetime(2026, 7, 17, tzinfo=timezone.utc)
@@ -54,12 +54,14 @@ class FakeProvider:
         error: Exception | None = None,
         provider_name: str = "fixture-provider",
         model_name: str = "fixture-model",
+        prompt_version: str = "fixture-prompt-v1",
     ) -> None:
         self.response = [] if response is None else response
         self.error = error
         self.calls = 0
         self.provider_name = provider_name
         self.model_name = model_name
+        self.prompt_version = prompt_version
 
     def analyze(self, events: list[dict[str, object]]) -> object:
         self.calls += 1
@@ -315,6 +317,142 @@ def test_action_at_or_before_as_of_is_expired(valid_until: str) -> None:
         )
         == []
     )
+
+
+@pytest.mark.parametrize(
+    ("payload", "candidates"),
+    [
+        (action_payload(action="reduce_short"), {"BTCUSDT": "long"}),
+        (
+            action_payload(valid_until="2026-07-17T00:00:00Z"),
+            {"BTCUSDT": "long"},
+        ),
+        (action_payload(symbol="ETHUSDT"), {"BTCUSDT": "long"}),
+    ],
+)
+def test_audit_evaluation_returns_schema_valid_actions_before_candidate_filtering(
+    payload: dict[str, object],
+    candidates: dict[str, str],
+) -> None:
+    service = ModelRiskService(ModelConfig(), [FakeProvider([payload])])
+
+    result = service.evaluate_for_audit(
+        [{"headline": "notice"}],
+        candidates,
+        AS_OF,
+    )
+
+    assert result == [RiskAction.model_validate(payload)]
+
+
+def test_active_actions_replay_without_provider_and_expire_exactly_once() -> None:
+    valid_until = AS_OF + timedelta(hours=3)
+    provider = FakeProvider(
+        [
+            action_payload(
+                action="block_new",
+                valid_until=valid_until.isoformat(),
+            )
+        ]
+    )
+    service = ModelRiskService(ModelConfig(), [provider])
+    candidates = {"BTCUSDT": "long"}
+
+    initial = service.evaluate_for_audit(
+        [{"headline": "notice"}],
+        candidates,
+        AS_OF,
+    )
+    hour_one = service.evaluate_for_audit([], candidates, AS_OF + timedelta(hours=1))
+    hour_two = service.evaluate_for_audit([], candidates, AS_OF + timedelta(hours=2))
+    expiry = service.evaluate_for_audit([], candidates, valid_until)
+    after_expiry = service.evaluate_for_audit(
+        [],
+        candidates,
+        valid_until + timedelta(hours=1),
+    )
+
+    assert [action.action for action in initial] == ["block_new"]
+    assert hour_one == initial
+    assert hour_two == initial
+    assert expiry == initial
+    assert after_expiry == []
+    assert provider.calls == 1
+    assert [
+        (attempt.provider, attempt.model, attempt.status, attempt.reason)
+        for attempt in service.attempt_trace()
+    ] == []
+
+
+def test_unfiltered_action_survives_memory_disk_and_active_paths(
+    tmp_path: Path,
+) -> None:
+    payload = action_payload(action="reduce_short")
+    events = [{"headline": "notice"}]
+    candidates = {"BTCUSDT": "long"}
+    cache_path = tmp_path / "model-cache.jsonl"
+    provider = FakeProvider([payload])
+    service = ModelRiskService(ModelConfig(), [provider], cache_path=cache_path)
+
+    initial = service.evaluate_for_audit(events, candidates, AS_OF)
+    memory = service.evaluate_for_audit(events, candidates, AS_OF)
+    active = service.evaluate_for_audit(
+        [],
+        candidates,
+        AS_OF + timedelta(hours=1),
+    )
+    disk_service = ModelRiskService(
+        ModelConfig(),
+        [FakeProvider(error=AssertionError("disk cache was not used"))],
+        cache_path=cache_path,
+    )
+    disk = disk_service.evaluate_for_audit(events, candidates, AS_OF)
+
+    expected = [RiskAction.model_validate(payload)]
+    assert initial == memory == active == disk == expected
+    assert provider.calls == 1
+    assert disk_service.attempt_trace()[0].reason == "disk_cache_hit"
+
+
+def test_new_event_batch_deterministically_replaces_same_symbol_action() -> None:
+    provider = FakeProvider(
+        [
+            action_payload(
+                action="reduce_long",
+                valid_until=(AS_OF + timedelta(hours=6)).isoformat(),
+            )
+        ]
+    )
+    service = ModelRiskService(ModelConfig(), [provider])
+    candidates = {"BTCUSDT": "long"}
+    service.evaluate_for_audit([{"headline": "first"}], candidates, AS_OF)
+    provider.response = [
+        action_payload(
+            action="block_new",
+            valid_until=(AS_OF + timedelta(hours=3)).isoformat(),
+        )
+    ]
+
+    updated = service.evaluate_for_audit(
+        [{"headline": "second"}],
+        candidates,
+        AS_OF + timedelta(hours=1),
+    )
+    replay = service.evaluate_for_audit(
+        [],
+        candidates,
+        AS_OF + timedelta(hours=2),
+    )
+    expiry = service.evaluate_for_audit(
+        [],
+        candidates,
+        AS_OF + timedelta(hours=3),
+    )
+
+    assert [action.action for action in updated] == ["block_new"]
+    assert [action.action for action in replay] == ["block_new"]
+    assert [action.action for action in expiry] == ["block_new"]
+    assert provider.calls == 2
 
 
 def completion_response(actions: list[dict[str, object]]) -> dict[str, object]:
@@ -599,8 +737,16 @@ def test_deepseek_review_is_only_used_for_major_or_low_confidence_events(
     confidence: float,
     expected_review_calls: int,
 ) -> None:
-    flash = FakeProvider([action_payload(confidence=confidence)])
-    reviewer = FakeProvider([action_payload(action="block_new")])
+    flash = FakeProvider(
+        [action_payload(confidence=confidence)],
+        provider_name="deepseek",
+        model_name="flash-model",
+    )
+    reviewer = FakeProvider(
+        [action_payload(action="block_new")],
+        provider_name="deepseek",
+        model_name="reviewer-model",
+    )
     provider = DeepSeekReviewProvider(flash, reviewer)
 
     result = provider.analyze(events)
@@ -609,13 +755,36 @@ def test_deepseek_review_is_only_used_for_major_or_low_confidence_events(
     assert reviewer.calls == expected_review_calls
     expected = "block_new" if expected_review_calls else "reduce_long"
     assert result[0]["action"] == expected
+    expected_models = (
+        ["flash-model", "reviewer-model"] if expected_review_calls else ["flash-model"]
+    )
+    assert [
+        (attempt.provider, attempt.model, attempt.status, attempt.reason)
+        for attempt in provider.attempt_trace()
+    ] == [("deepseek", model, "success", "provider_success") for model in expected_models]
 
 
 def test_deepseek_review_failure_falls_back_to_qwen_before_local() -> None:
-    flash = FakeProvider([action_payload(confidence=0.5)])
-    reviewer = FakeProvider(error=TimeoutError("review failed"))
-    qwen = FakeProvider([action_payload(action="block_new")])
-    local = FakeProvider([action_payload(action="neutral")])
+    flash = FakeProvider(
+        [action_payload(confidence=0.5)],
+        provider_name="deepseek",
+        model_name="flash-model",
+    )
+    reviewer = FakeProvider(
+        error=TimeoutError("review failed"),
+        provider_name="deepseek",
+        model_name="reviewer-model",
+    )
+    qwen = FakeProvider(
+        [action_payload(action="block_new")],
+        provider_name="qwen",
+        model_name="qwen-model",
+    )
+    local = FakeProvider(
+        [action_payload(action="neutral")],
+        provider_name="local",
+        model_name="local-model",
+    )
     service = ModelRiskService(
         ModelConfig(),
         [DeepSeekReviewProvider(flash, reviewer), qwen, local],
@@ -629,6 +798,80 @@ def test_deepseek_review_failure_falls_back_to_qwen_before_local() -> None:
 
     assert [action.action for action in result] == ["block_new"]
     assert (flash.calls, reviewer.calls, qwen.calls, local.calls) == (1, 1, 1, 0)
+    assert [
+        (
+            attempt.provider,
+            attempt.model,
+            attempt.status,
+            attempt.reason,
+            attempt.error,
+        )
+        for attempt in service.attempt_trace()
+    ] == [
+        (
+            "deepseek",
+            "flash-model",
+            "success",
+            "provider_success",
+            "",
+        ),
+        (
+            "deepseek",
+            "reviewer-model",
+            "error",
+            "provider_error",
+            "TimeoutError",
+        ),
+        (
+            "qwen",
+            "qwen-model",
+            "success",
+            "provider_success",
+            "",
+        ),
+    ]
+    assert "review failed" not in repr(service.attempt_trace())
+
+
+@pytest.mark.parametrize(
+    ("events", "confidence", "expected_model"),
+    [
+        ([{"headline": "routine listing notice"}], 0.9, "flash-model"),
+        ([{"headline": "Exchange hack confirmed"}], 0.9, "reviewer-model"),
+        ([{"headline": "routine listing notice"}], 0.5, "reviewer-model"),
+    ],
+)
+def test_deepseek_cache_records_the_actual_result_submodel(
+    tmp_path: Path,
+    events: list[dict[str, object]],
+    confidence: float,
+    expected_model: str,
+) -> None:
+    flash = FakeProvider(
+        [action_payload(confidence=confidence)],
+        provider_name="deepseek",
+        model_name="flash-model",
+    )
+    reviewer = FakeProvider(
+        [action_payload(action="block_new")],
+        provider_name="deepseek",
+        model_name="reviewer-model",
+    )
+    cache_path = tmp_path / "model-cache.jsonl"
+    service = ModelRiskService(
+        ModelConfig(),
+        [DeepSeekReviewProvider(flash, reviewer)],
+        cache_path=cache_path,
+    )
+
+    service.evaluate_for_audit(events, {"BTCUSDT": "long"}, AS_OF)
+
+    record = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert record["provenance"] == {
+        "provider": "deepseek",
+        "model": expected_model,
+        "prompt_version": "fixture-prompt-v1",
+    }
 
 
 def test_invalid_cloud_output_falls_back_to_next_provider() -> None:
@@ -748,14 +991,25 @@ def test_same_event_batch_reuses_valid_sha256_jsonl_cache(
     assert (first_provider.calls, second_provider.calls) == (1, 0)
     assert len(cached_text.splitlines()) == 1
     assert len(cached_record["input_hash"]) == 64
-    assert set(cached_record) == {"input_hash", "expires_at", "actions"}
+    assert set(cached_record) == {
+        "input_hash",
+        "expires_at",
+        "actions",
+        "provenance",
+    }
+    assert cached_record["provenance"] == {
+        "model": "fixture-model",
+        "prompt_version": "fixture-prompt-v1",
+        "provider": "fixture-provider",
+    }
     assert "public cache event" not in cached_text
     assert "ignored-input-secret" not in cached_text
     assert "environment-secret" not in cached_text
     assert [
         (attempt.provider, attempt.model, attempt.status, attempt.reason)
         for attempt in second_service.attempt_trace()
-    ] == [("cache", "disk", "cache", "disk_cache_hit")]
+    ] == [("fixture-provider", "fixture-model", "cache", "disk_cache_hit")]
+    assert second_service.attempt_trace()[0].prompt_version == "fixture-prompt-v1"
 
 
 def test_memory_cache_hit_has_an_accurate_attempt_trace() -> None:
@@ -770,8 +1024,92 @@ def test_memory_cache_hit_has_an_accurate_attempt_trace() -> None:
     assert [
         (attempt.provider, attempt.model, attempt.status, attempt.reason)
         for attempt in service.attempt_trace()
-    ] == [("cache", "memory", "cache", "memory_cache_hit")]
+    ] == [("fixture-provider", "fixture-model", "cache", "memory_cache_hit")]
+    assert service.attempt_trace()[0].prompt_version == "fixture-prompt-v1"
     assert provider.calls == 1
+
+
+def test_legacy_disk_cache_remains_readable_with_unknown_provenance(
+    tmp_path: Path,
+) -> None:
+    events = [{"headline": "legacy cache event"}]
+    payload = action_payload()
+    cache_path = tmp_path / "model_cache.jsonl"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "input_hash": event_batch_hash(events),
+                "expires_at": payload["valid_until"],
+                "actions": [payload],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    provider = FakeProvider(error=AssertionError("legacy cache was not used"))
+    service = ModelRiskService(ModelConfig(), [provider], cache_path=cache_path)
+
+    result = service.evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+
+    assert result == [RiskAction.model_validate(payload)]
+    assert provider.calls == 0
+    attempt = service.attempt_trace()[0]
+    assert (
+        attempt.provider,
+        attempt.model,
+        attempt.prompt_version,
+        attempt.status,
+        attempt.reason,
+    ) == (
+        "unknown-provider",
+        "unknown-model",
+        "unknown-prompt-version",
+        "cache",
+        "disk_cache_hit",
+    )
+
+
+@pytest.mark.parametrize(
+    "record_update",
+    [
+        {"unexpected": "MUST_NOT_BE_RECORDED"},
+        {
+            "provenance": {
+                "provider": "fixture-provider",
+                "model": "fixture-model",
+                "prompt_version": "fixture-prompt-v1",
+                "api_key": "MUST_NOT_BE_RECORDED",
+            }
+        },
+    ],
+)
+def test_cache_rejects_extra_fields_without_recording_them(
+    tmp_path: Path,
+    record_update: dict[str, object],
+) -> None:
+    events = [{"headline": "cache event"}]
+    payload = action_payload()
+    record: dict[str, object] = {
+        "input_hash": event_batch_hash(events),
+        "expires_at": payload["valid_until"],
+        "actions": [payload],
+        "provenance": {
+            "provider": "fixture-provider",
+            "model": "fixture-model",
+            "prompt_version": "fixture-prompt-v1",
+        },
+    }
+    record.update(record_update)
+    cache_path = tmp_path / "model_cache.jsonl"
+    cache_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    provider = FakeProvider([action_payload(action="block_new")])
+    service = ModelRiskService(ModelConfig(), [provider], cache_path=cache_path)
+
+    result = service.evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+
+    assert [action.action for action in result] == ["block_new"]
+    assert provider.calls == 1
+    assert "MUST_NOT_BE_RECORDED" not in repr(service.attempt_trace())
 
 
 def test_expired_cache_is_not_reused(tmp_path: Path) -> None:

@@ -6,6 +6,7 @@ from urllib.parse import unquote_plus, urlsplit
 import httpx
 
 from crypto_mr.config import ModelConfig
+from crypto_mr.model_filter.audit import ProviderAttempt
 from crypto_mr.model_filter.schema import RiskAction
 
 
@@ -271,14 +272,34 @@ class DeepSeekReviewProvider:
             )
         )
         self.prompt_version = PROMPT_VERSION
+        self._attempts: tuple[ProviderAttempt, ...] = ()
+
+    def attempt_trace(self) -> tuple[ProviderAttempt, ...]:
+        return self._attempts
 
     def analyze(
         self,
         events: list[dict[str, object]],
     ) -> list[dict[str, object]]:
-        actions = self.flash.analyze(events)
+        attempts: list[ProviderAttempt] = []
+        try:
+            actions = self.flash.analyze(events)
+        except Exception as exc:
+            attempts.append(_provider_attempt(self.flash, "error", type(exc).__name__))
+            self._attempts = tuple(attempts)
+            raise
+        attempts.append(_provider_attempt(self.flash, "success"))
         if self._is_major(events) or self._has_low_confidence(actions):
-            return self.reviewer.analyze(events)
+            try:
+                reviewed = self.reviewer.analyze(events)
+            except Exception as exc:
+                attempts.append(_provider_attempt(self.reviewer, "error", type(exc).__name__))
+                self._attempts = tuple(attempts)
+                raise
+            attempts.append(_provider_attempt(self.reviewer, "success"))
+            self._attempts = tuple(attempts)
+            return reviewed
+        self._attempts = tuple(attempts)
         return actions
 
     @staticmethod
@@ -312,6 +333,30 @@ class DeepSeekReviewProvider:
             except (TypeError, ValueError):
                 continue
         return False
+
+
+def _provider_attempt(
+    provider: ModelProvider,
+    status: str,
+    error: str = "",
+) -> ProviderAttempt:
+    return ProviderAttempt(
+        provider=_provider_metadata(provider, "provider_name", "unknown-provider"),
+        model=_provider_metadata(provider, "model_name", "unknown-model"),
+        status="success" if status == "success" else "error",
+        reason="provider_success" if status == "success" else "provider_error",
+        error=error,
+        prompt_version=_provider_metadata(
+            provider,
+            "prompt_version",
+            "unknown-prompt-version",
+        ),
+    )
+
+
+def _provider_metadata(provider: ModelProvider, field: str, fallback: str) -> str:
+    value = getattr(provider, field, None)
+    return value if isinstance(value, str) and value else fallback
 
 
 def create_providers(

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 
-AttemptStatus = Literal["success", "error", "invalid", "cache", "skipped"]
+AttemptStatus = Literal["success", "error", "invalid", "cache", "active", "skipped"]
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,7 @@ class ProviderAttempt:
     status: AttemptStatus
     reason: str
     error: str = ""
+    prompt_version: str = "unknown-prompt-version"
 
 
 def normalized_attempt_trace(service: object) -> tuple[ProviderAttempt, ...]:
@@ -33,6 +34,10 @@ def normalized_attempt_trace(service: object) -> tuple[ProviderAttempt, ...]:
             status=_safe_status(_field(attempt, "status")),
             reason=_safe_reason(_field(attempt, "reason")),
             error=_safe_error_type(_field(attempt, "error")),
+            prompt_version=_safe_metadata(
+                _field(attempt, "prompt_version"),
+                "unknown-prompt-version",
+            ),
         )
         for attempt in trace
     )
@@ -57,6 +62,7 @@ def _safe_status(value: object) -> AttemptStatus:
         "error",
         "invalid",
         "cache",
+        "active",
         "skipped",
     }
     return value if isinstance(value, str) and value in allowed else "invalid"
@@ -73,6 +79,8 @@ def _safe_reason(value: object) -> str:
         "no_provider",
         "model_mode_off",
         "empty_events",
+        "active_action_replay",
+        "active_action_expired",
     }
     return value if isinstance(value, str) and value in allowed else "invalid_attempt_trace"
 

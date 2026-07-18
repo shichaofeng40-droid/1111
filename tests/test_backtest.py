@@ -1152,6 +1152,112 @@ def test_outer_model_validation_rejects_invalid_risk_actions(
     assert audit[0]["reason"] == reason
 
 
+@pytest.mark.parametrize(
+    ("item", "intents", "reason"),
+    [
+        (
+            model_action(action="reduce_short"),
+            {"BTCUSDT": "long"},
+            "candidate_direction_mismatch",
+        ),
+        (
+            model_action(
+                action="reduce_long",
+                as_of=pd.Timestamp("2026-01-04T20:00:00Z"),
+            ),
+            {"BTCUSDT": "long"},
+            "action_expired",
+        ),
+        (
+            model_action(symbol="ETHUSDT", action="reduce_long"),
+            {"BTCUSDT": "long"},
+            "symbol_not_candidate",
+        ),
+    ],
+)
+def test_real_model_service_exposes_outer_validation_reasons(
+    tmp_path: Path,
+    item: dict[str, object],
+    intents: dict[str, str],
+    reason: str,
+) -> None:
+    class Provider:
+        provider_name = "fixture-provider"
+        model_name = "fixture-model"
+        prompt_version = "fixture-prompt-v1"
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            return [item]
+
+    service = ModelRiskService(
+        ModelConfig(),
+        [Provider()],
+        cache_path=tmp_path / "model-cache.jsonl",
+    )
+
+    actions, rows, audit = model_actions(
+        [{"published_at": "2026-01-05T00:00:00+00:00", "headline": "Notice"}],
+        intents,
+        pd.Timestamp("2026-01-05T00:00:00Z"),
+        service,
+    )
+
+    assert actions == {}
+    assert rows == []
+    assert reason in {row["reason"] for row in audit}
+
+
+def test_model_block_new_persists_without_recalling_provider_until_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+    tmp_path: Path,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=6, freq="h", tz="UTC")
+
+    class Provider:
+        provider_name = "fixture-provider"
+        model_name = "fixture-model"
+        prompt_version = "fixture-prompt-v1"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            self.calls += 1
+            return [model_action(action="block_new", as_of=index[0])]
+
+    data = compact_market_data(
+        index,
+        btc_open=[100.0, 100.0, 50.0, 25.0, 25.0, 25.0],
+        btc_close=[100.0, 100.0, 50.0, 25.0, 25.0, 25.0],
+    )
+    target = pd.Series(0.0, index=SYMBOLS)
+    target["BTCUSDT"] = 0.10
+    force_targets(monkeypatch, [target] * len(index))
+    provider = Provider()
+    service = ModelRiskService(
+        ModelConfig(),
+        [provider],
+        cache_path=tmp_path / "model-cache.jsonl",
+    )
+
+    result = backtest.run_backtest(
+        data,
+        app_config,
+        events=[{"published_at": index[1], "headline": "Risk notice"}],
+        model_service=service,
+    )
+
+    quantities = result.quantities["BTCUSDT"]
+    assert quantities.loc[index[2]] == pytest.approx(quantities.loc[index[1]])
+    assert quantities.loc[index[3]] == pytest.approx(quantities.loc[index[1]])
+    assert quantities.loc[index[4]] == pytest.approx(quantities.loc[index[1]])
+    assert quantities.loc[index[5]] > quantities.loc[index[4]]
+    assert provider.calls == 1
+    expired = result.model_audit[result.model_audit["reason"] == "action_expired"]
+    assert expired["timestamp"].tolist() == [index[4]]
+
+
 def test_outer_model_validation_accepts_an_existing_risk_action() -> None:
     action = RiskAction.model_validate(model_action())
 
