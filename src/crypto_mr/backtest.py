@@ -42,6 +42,7 @@ from crypto_mr.portfolio import (
     build_target_weights,
     update_position_intents,
 )
+from crypto_mr.result_audit import PNL_COLUMNS, attach_result_audit
 from crypto_mr.signals import market_stress, residual_zscore, trend_scale
 from crypto_mr.types import BacktestResult, MarketData, UniverseSnapshot
 from crypto_mr.universe import (
@@ -256,7 +257,7 @@ def run_backtest(
 
         append_state(timestamp, equity, actual_weights, pending_target)
 
-    return BacktestResult(
+    result = BacktestResult(
         equity=pd.Series(equity_values, index=index, name="equity", dtype=float),
         weights=pd.DataFrame(weight_rows, index=index, columns=symbols, dtype=float),
         trades=pd.DataFrame(trades_ledger, columns=TRADE_COLUMNS),
@@ -274,6 +275,23 @@ def run_backtest(
         bankrupt=bankrupt,
         termination_reason=termination_reason,
         termination_timestamp=termination_timestamp,
+        pnl=pd.DataFrame(columns=PNL_COLUMNS),
+        symbol_pnl=pd.DataFrame(0.0, index=index, columns=symbols),
+        market_returns=pd.DataFrame(index=index, columns=symbols, dtype=float),
+        metadata={"initial_equity": float(initial_equity), "strategy": "mean_reversion_momentum"},
+    )
+    aligned_market_data = MarketData(
+        open=frames["open"],
+        high=frames["high"],
+        low=frames["low"],
+        close=frames["close"],
+        quote_volume=frames["quote_volume"],
+        funding_rate=frames["funding_rate"],
+    )
+    return attach_result_audit(
+        result,
+        aligned_market_data,
+        initial_equity=initial_equity,
     )
 
 

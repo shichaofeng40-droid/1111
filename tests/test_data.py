@@ -84,14 +84,40 @@ def test_fetch_klines_paginates_with_explicit_cursor() -> None:
                 200,
                 json=[
                     [0, "100", "105", "99", "102", "12", 3_599_999, "1224", 10, "6", "612", "0"],
-                    [3_600_000, "102", "106", "101", "104", "11", 7_199_999, "1144", 9, "5", "520", "0"],
+                    [
+                        3_600_000,
+                        "102",
+                        "106",
+                        "101",
+                        "104",
+                        "11",
+                        7_199_999,
+                        "1144",
+                        9,
+                        "5",
+                        "520",
+                        "0",
+                    ],
                 ],
             )
         if start_time == 7_200_000:
             return httpx.Response(
                 200,
                 json=[
-                    [7_200_000, "104", "108", "103", "107", "10", 10_799_999, "1070", 8, "4", "428", "0"]
+                    [
+                        7_200_000,
+                        "104",
+                        "108",
+                        "103",
+                        "107",
+                        "10",
+                        10_799_999,
+                        "1070",
+                        8,
+                        "4",
+                        "428",
+                        "0",
+                    ]
                 ],
             )
         if start_time == 10_800_000:
@@ -109,7 +135,9 @@ def test_fetch_klines_paginates_with_explicit_cursor() -> None:
 def test_fetch_klines_rejects_non_advancing_cursor() -> None:
     payload = [[0, "100", "105", "99", "102", "12", -1, "1224", 10, "6", "612", "0"]]
     client = BinancePublicClient(
-        httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)))
+        httpx.Client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+        )
     )
 
     with pytest.raises(RuntimeError, match="pagination did not advance"):
@@ -195,7 +223,9 @@ def test_write_market_directory_records_manifest_and_loads_market_data(tmp_path:
         {
             "symbol": "BTCUSDT",
             "file": "BTCUSDT/funding.parquet",
-            "sha256": hashlib.sha256((root / "BTCUSDT" / "funding.parquet").read_bytes()).hexdigest(),
+            "sha256": hashlib.sha256(
+                (root / "BTCUSDT" / "funding.parquet").read_bytes()
+            ).hexdigest(),
             "start": "2026-01-01T00:00:00Z",
             "end": "2026-01-01T01:00:00Z",
             "downloaded_at": "2026-01-03T04:05:06Z",
@@ -204,7 +234,9 @@ def test_write_market_directory_records_manifest_and_loads_market_data(tmp_path:
         {
             "symbol": "BTCUSDT",
             "file": "BTCUSDT/klines.parquet",
-            "sha256": hashlib.sha256((root / "BTCUSDT" / "klines.parquet").read_bytes()).hexdigest(),
+            "sha256": hashlib.sha256(
+                (root / "BTCUSDT" / "klines.parquet").read_bytes()
+            ).hexdigest(),
             "start": "2026-01-01T00:00:00Z",
             "end": "2026-01-01T01:00:00Z",
             "downloaded_at": "2026-01-03T04:05:06Z",
@@ -213,7 +245,9 @@ def test_write_market_directory_records_manifest_and_loads_market_data(tmp_path:
         {
             "symbol": "ETHUSDT",
             "file": "ETHUSDT/funding.parquet",
-            "sha256": hashlib.sha256((root / "ETHUSDT" / "funding.parquet").read_bytes()).hexdigest(),
+            "sha256": hashlib.sha256(
+                (root / "ETHUSDT" / "funding.parquet").read_bytes()
+            ).hexdigest(),
             "start": "2026-01-01T00:00:00Z",
             "end": "2026-01-01T01:00:00Z",
             "downloaded_at": "2026-01-03T04:05:06Z",
@@ -222,7 +256,9 @@ def test_write_market_directory_records_manifest_and_loads_market_data(tmp_path:
         {
             "symbol": "ETHUSDT",
             "file": "ETHUSDT/klines.parquet",
-            "sha256": hashlib.sha256((root / "ETHUSDT" / "klines.parquet").read_bytes()).hexdigest(),
+            "sha256": hashlib.sha256(
+                (root / "ETHUSDT" / "klines.parquet").read_bytes()
+            ).hexdigest(),
             "start": "2026-01-01T00:00:00Z",
             "end": "2026-01-01T01:00:00Z",
             "downloaded_at": "2026-01-03T04:05:06Z",
@@ -282,7 +318,12 @@ def test_write_market_directory_rejects_invalid_symbol(tmp_path: Path, symbol: s
 
 @pytest.mark.parametrize(
     "file_name",
-    ["/tmp/klines.parquet", "../klines.parquet", "BTCUSDT/../klines.parquet", "BTCUSDT/a/klines.parquet"],
+    [
+        "/tmp/klines.parquet",
+        "../klines.parquet",
+        "BTCUSDT/../klines.parquet",
+        "BTCUSDT/a/klines.parquet",
+    ],
 )
 def test_load_market_directory_rejects_escaping_manifest_file_path(
     tmp_path: Path, file_name: str
@@ -297,7 +338,9 @@ def test_load_market_directory_rejects_escaping_manifest_file_path(
         load_market_directory(root)
 
 
-def test_load_market_directory_rejects_file_resolved_outside_symbol_directory(tmp_path: Path) -> None:
+def test_load_market_directory_rejects_file_resolved_outside_symbol_directory(
+    tmp_path: Path,
+) -> None:
     root = _write_single_market(tmp_path)
     outside = tmp_path / "outside.parquet"
     write_parquet_atomic(pd.DataFrame({"close": [1.0]}), outside)
@@ -324,7 +367,10 @@ def test_load_market_directory_rejects_invalid_manifest_symbol(tmp_path: Path) -
         load_market_directory(root)
 
 
-@pytest.mark.parametrize("field, value", [("rows", 3), ("start", "2026-01-01T01:00:00Z"), ("end", "2026-01-01T02:00:00Z")])
+@pytest.mark.parametrize(
+    "field, value",
+    [("rows", 3), ("start", "2026-01-01T01:00:00Z"), ("end", "2026-01-01T02:00:00Z")],
+)
 def test_load_market_directory_rejects_manifest_frame_metadata_mismatch(
     tmp_path: Path, field: str, value: int | str
 ) -> None:
@@ -358,17 +404,24 @@ def test_load_market_directory_rejects_non_utc_funding_timestamp(tmp_path: Path)
     )
     funding = pd.DataFrame(
         {"funding_rate": [0.0001]},
-        index=pd.date_range("2026-01-01", periods=1, freq="h", tz="Asia/Shanghai", name="timestamp"),
+        index=pd.date_range(
+            "2026-01-01", periods=1, freq="h", tz="Asia/Shanghai", name="timestamp"
+        ),
     )
 
     with pytest.raises(ValueError, match="UTC"):
-        write_market_directory(root, "BTCUSDT", klines, funding, downloaded_at="2026-01-03T04:05:06Z")
+        write_market_directory(
+            root, "BTCUSDT", klines, funding, downloaded_at="2026-01-03T04:05:06Z"
+        )
 
 
-@pytest.mark.parametrize("second_index", [
-    pd.date_range("2026-01-01T01:00:00Z", periods=2, freq="h", name="timestamp"),
-    pd.date_range("2026-01-01T00:00:00Z", periods=3, freq="h", name="timestamp"),
-])
+@pytest.mark.parametrize(
+    "second_index",
+    [
+        pd.date_range("2026-01-01T01:00:00Z", periods=2, freq="h", name="timestamp"),
+        pd.date_range("2026-01-01T00:00:00Z", periods=3, freq="h", name="timestamp"),
+    ],
+)
 def test_load_market_directory_rejects_misaligned_kline_panel(
     tmp_path: Path, second_index: pd.DatetimeIndex
 ) -> None:
@@ -393,9 +446,7 @@ def test_load_market_directory_rejects_quote_volume_nan_in_final_panel(tmp_path:
         index=index,
     )
     funding = pd.DataFrame({"funding_rate": [0.0001]}, index=index[:1])
-    write_market_directory(
-        root, "ETHUSDT", klines, funding, downloaded_at="2026-01-03T04:05:06Z"
-    )
+    write_market_directory(root, "ETHUSDT", klines, funding, downloaded_at="2026-01-03T04:05:06Z")
 
     with pytest.raises(ValueError, match="market panel contains missing values"):
         load_market_directory(root)
@@ -415,9 +466,7 @@ def test_load_market_directory_preserves_sparse_funding_timestamps(tmp_path: Pat
         index=index,
     )
     funding = pd.DataFrame({"funding_rate": [0.0002]}, index=index[1:])
-    write_market_directory(
-        root, "ETHUSDT", klines, funding, downloaded_at="2026-01-03T04:05:06Z"
-    )
+    write_market_directory(root, "ETHUSDT", klines, funding, downloaded_at="2026-01-03T04:05:06Z")
 
     market = load_market_directory(root)
 

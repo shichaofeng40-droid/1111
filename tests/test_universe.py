@@ -26,7 +26,9 @@ def _liquidity_stats(symbols: tuple[str, ...], **overrides: float) -> pd.DataFra
         "missing_rate": 0.0,
     }
     values.update(overrides)
-    return pd.DataFrame({key: [value] * len(symbols) for key, value in values.items()}, index=symbols)
+    return pd.DataFrame(
+        {key: [value] * len(symbols) for key, value in values.items()}, index=symbols
+    )
 
 
 def _passing_diagnostics(symbols: tuple[str, ...]) -> pd.DataFrame:
@@ -89,9 +91,7 @@ def test_conditionals_fill_failed_core_up_to_seven() -> None:
     diagnostics.loc["SOLUSDT", "median_quote_volume"] = 11
     diagnostics.loc["BNBUSDT", "median_quote_volume"] = 10
 
-    snapshot = select_trade_universe(
-        datetime(2026, 7, 13, tzinfo=timezone.utc), diagnostics, cfg
-    )
+    snapshot = select_trade_universe(datetime(2026, 7, 13, tzinfo=timezone.utc), diagnostics, cfg)
 
     assert snapshot.active == (
         "BTCUSDT",
@@ -108,7 +108,9 @@ def test_conditionals_fill_failed_core_up_to_seven() -> None:
 def test_experimental_symbol_uses_same_eligibility_and_respects_limit(tmp_path: Path) -> None:
     config_path = tmp_path / "research.yaml"
     raw = Path("configs/research.yaml").read_text(encoding="utf-8")
-    config_path.write_text(raw.replace("experimental_enabled: false", "experimental_enabled: true"), encoding="utf-8")
+    config_path.write_text(
+        raw.replace("experimental_enabled: false", "experimental_enabled: true"), encoding="utf-8"
+    )
     cfg = load_config(config_path).universe
     symbols = (*cfg.core, *cfg.conditional, *cfg.experimental)
     diagnostics = _passing_diagnostics(symbols)
@@ -116,9 +118,7 @@ def test_experimental_symbol_uses_same_eligibility_and_respects_limit(tmp_path: 
     diagnostics.loc["SOLUSDT", "median_quote_volume"] = 11
     diagnostics.loc["1000PEPEUSDT", "median_quote_volume"] = 100
 
-    snapshot = select_trade_universe(
-        datetime(2026, 7, 13, tzinfo=timezone.utc), diagnostics, cfg
-    )
+    snapshot = select_trade_universe(datetime(2026, 7, 13, tzinfo=timezone.utc), diagnostics, cfg)
 
     assert snapshot.active == (
         "BTCUSDT",
@@ -185,7 +185,12 @@ def test_candidate_diagnostics_require_complete_history_and_nonzero_variance() -
     )
 
     assert diagnostics.loc[["SHORTUSDT", "FLATUSDT", "NANUSDT"], "eligible"].eq(False).all()
-    assert diagnostics.loc[["SHORTUSDT", "FLATUSDT", "NANUSDT"], ["market_correlation", "vr24"]].isna().all().all()
+    assert (
+        diagnostics.loc[["SHORTUSDT", "FLATUSDT", "NANUSDT"], ["market_correlation", "vr24"]]
+        .isna()
+        .all()
+        .all()
+    )
 
 
 def test_candidate_diagnostics_calculates_unified_eligibility() -> None:

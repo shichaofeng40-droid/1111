@@ -25,7 +25,7 @@ def price_frame(hours: int = 900) -> pd.DataFrame:
         },
         index=index,
     )
-    frame.loc[frame.index[-24]:, "DOGEUSDT"] *= np.linspace(1.0, 0.75, 24)
+    frame.loc[frame.index[-24] :, "DOGEUSDT"] *= np.linspace(1.0, 0.75, 24)
     return frame
 
 
@@ -53,9 +53,7 @@ def test_uptrend_reduces_short_scale() -> None:
 def test_market_stress_reduces_exposure_for_aligned_btc_eth_extremes() -> None:
     close = price_frame()
     trend = np.exp(np.arange(len(close)) * 0.001)
-    close[["BTCUSDT", "ETHUSDT"]] = close[["BTCUSDT", "ETHUSDT"]].mul(
-        trend, axis=0
-    )
+    close[["BTCUSDT", "ETHUSDT"]] = close[["BTCUSDT", "ETHUSDT"]].mul(trend, axis=0)
 
     stress = market_stress(close, SignalConfig())
 
@@ -107,17 +105,13 @@ def test_residual_returns_use_known_beta_with_nonconstant_market_factor() -> Non
         {
             "BTCUSDT": np.exp(np.r_[0.0, factor_returns].cumsum()),
             "ETHUSDT": np.exp(np.r_[0.0, factor_returns].cumsum()),
-            "ALTUSDT": np.exp(
-                np.r_[0.0, 2.0 * factor_returns + idiosyncratic_returns].cumsum()
-            ),
+            "ALTUSDT": np.exp(np.r_[0.0, 2.0 * factor_returns + idiosyncratic_returns].cumsum()),
         },
         index=index,
     )
 
     residual = residual_returns(close, ("BTCUSDT", "ETHUSDT"), beta_hours=4)
-    observed_beta = (np.log(close).diff().iloc[-1, 2] - residual.iloc[-1, 2]) / (
-        factor_returns[-1]
-    )
+    observed_beta = (np.log(close).diff().iloc[-1, 2] - residual.iloc[-1, 2]) / (factor_returns[-1])
 
     np.testing.assert_allclose(observed_beta, 2.0, rtol=0.0, atol=1e-12)
     np.testing.assert_allclose(residual.iloc[-1, 2], 0.02, rtol=0.0, atol=1e-12)
@@ -196,9 +190,7 @@ def test_signal_values_do_not_change_when_future_close_changes() -> None:
         {
             "BTCUSDT": factor_close,
             "ETHUSDT": 2.0 * factor_close,
-            "ALTUSDT": np.exp(
-                np.r_[0.0, 1.5 * factor_returns + alt_residuals].cumsum()
-            ),
+            "ALTUSDT": np.exp(np.r_[0.0, 1.5 * factor_returns + alt_residuals].cumsum()),
         },
         index=index,
     )
@@ -210,7 +202,7 @@ def test_signal_values_do_not_change_when_future_close_changes() -> None:
         market_stress(close, cfg),
     )
     changed = close.copy()
-    changed.loc[index[21]:, :] *= np.exp(np.linspace(0.1, 0.9, hours - 21))[:, None]
+    changed.loc[index[21] :, :] *= np.exp(np.linspace(0.1, 0.9, hours - 21))[:, None]
     mutated = (
         market_factor(changed, ("BTCUSDT", "ETHUSDT")),
         residual_zscore(changed, ("BTCUSDT", "ETHUSDT"), cfg),

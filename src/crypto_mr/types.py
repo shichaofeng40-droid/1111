@@ -51,3 +51,7 @@ class BacktestResult:
     bankrupt: bool
     termination_reason: str | None
     termination_timestamp: datetime | None
+    pnl: pd.DataFrame
+    symbol_pnl: pd.DataFrame
+    market_returns: pd.DataFrame
+    metadata: dict[str, object]

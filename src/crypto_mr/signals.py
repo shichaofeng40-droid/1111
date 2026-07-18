@@ -23,8 +23,10 @@ def residual_returns(
     returns = np.log(_valid_close(close)).diff()
     factor = market_factor(close, reference)
     factor_var = factor.rolling(beta_hours, min_periods=beta_hours).var()
-    beta = returns.rolling(beta_hours, min_periods=beta_hours).cov(factor).div(
-        factor_var.where(factor_var > 0.0), axis=0
+    beta = (
+        returns.rolling(beta_hours, min_periods=beta_hours)
+        .cov(factor)
+        .div(factor_var.where(factor_var > 0.0), axis=0)
     )
     return returns.sub(beta.mul(factor, axis=0))
 
@@ -35,9 +37,7 @@ def residual_zscore(
     cfg: SignalConfig,
 ) -> pd.DataFrame:
     residual = residual_returns(close, reference, cfg.beta_hours)
-    deviation = residual.rolling(
-        cfg.residual_hours, min_periods=cfg.residual_hours
-    ).sum()
+    deviation = residual.rolling(cfg.residual_hours, min_periods=cfg.residual_hours).sum()
     scale = deviation.rolling(cfg.scale_hours, min_periods=cfg.scale_hours).std(ddof=1)
     return deviation.div(scale.where(scale > 0.0))
 
@@ -52,34 +52,26 @@ def _extreme_trend_masks(
     pd.DataFrame,
 ]:
     valid_close = _valid_close(close)
-    fast = valid_close.rolling(
-        cfg.fast_ma_hours, min_periods=cfg.fast_ma_hours
-    ).mean()
-    slow = valid_close.rolling(
-        cfg.slow_ma_hours, min_periods=cfg.slow_ma_hours
-    ).mean()
+    fast = valid_close.rolling(cfg.fast_ma_hours, min_periods=cfg.fast_ma_hours).mean()
+    slow = valid_close.rolling(cfg.slow_ma_hours, min_periods=cfg.slow_ma_hours).mean()
     returns_24h = np.log(valid_close).diff(cfg.residual_hours)
-    hourly_vol = np.log(valid_close).diff().rolling(
-        cfg.scale_hours, min_periods=cfg.scale_hours
-    ).std(ddof=1)
+    hourly_vol = (
+        np.log(valid_close).diff().rolling(cfg.scale_hours, min_periods=cfg.scale_hours).std(ddof=1)
+    )
     threshold = 1.5 * hourly_vol * np.sqrt(cfg.residual_hours)
     strong_up = (valid_close > slow) & (fast > slow)
     strong_down = (valid_close < slow) & (fast < slow)
     extreme_up = strong_up & (returns_24h > threshold)
     extreme_down = strong_down & (returns_24h < -threshold)
     complete_inputs = (
-        valid_close.notna()
-        & fast.notna()
-        & slow.notna()
-        & returns_24h.notna()
-        & hourly_vol.notna()
+        valid_close.notna() & fast.notna() & slow.notna() & returns_24h.notna() & hourly_vol.notna()
     )
     return strong_up, strong_down, extreme_up, extreme_down, complete_inputs
 
 
 def trend_scale(close: pd.DataFrame, cfg: SignalConfig) -> pd.DataFrame:
-    strong_up, strong_down, extreme_up, extreme_down, complete_inputs = (
-        _extreme_trend_masks(close, cfg)
+    strong_up, strong_down, extreme_up, extreme_down, complete_inputs = _extreme_trend_masks(
+        close, cfg
     )
     result: dict[str, pd.Series] = {}
     for symbol in close.columns:
@@ -104,8 +96,8 @@ def market_stress(close: pd.DataFrame, cfg: SignalConfig) -> pd.Series:
         return stress
 
     _, _, extreme_up, extreme_down, complete_inputs = _extreme_trend_masks(close, cfg)
-    aligned_extreme = (
-        extreme_up["BTCUSDT"] & extreme_up["ETHUSDT"]
-    ) | (extreme_down["BTCUSDT"] & extreme_down["ETHUSDT"])
+    aligned_extreme = (extreme_up["BTCUSDT"] & extreme_up["ETHUSDT"]) | (
+        extreme_down["BTCUSDT"] & extreme_down["ETHUSDT"]
+    )
     complete_market_inputs = complete_inputs["BTCUSDT"] & complete_inputs["ETHUSDT"]
     return stress.mask(complete_market_inputs, 1.0).mask(aligned_extreme, 0.5)

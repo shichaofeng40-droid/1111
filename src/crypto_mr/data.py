@@ -125,7 +125,10 @@ def validate_hourly_frame(frame: pd.DataFrame) -> None:
         raise ValueError("timestamps must be UTC datetimes")
     if not frame.index.is_monotonic_increasing or frame.index.has_duplicates:
         raise ValueError("timestamps must be unique and increasing")
-    if len(frame) > 1 and not ((frame.index.asi8[1:] - frame.index.asi8[:-1]) == HOUR_NANOSECONDS).all():
+    if (
+        len(frame) > 1
+        and not ((frame.index.asi8[1:] - frame.index.asi8[:-1]) == HOUR_NANOSECONDS).all()
+    ):
         raise ValueError("hourly gap detected")
     required = ["open", "high", "low", "close"]
     missing = set(required).difference(frame.columns)

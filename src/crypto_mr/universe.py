@@ -163,9 +163,9 @@ def eligible_mask(diagnostics: pd.DataFrame, cfg: UniverseConfig) -> pd.Series:
     if not required.issubset(diagnostics.columns):
         return pd.Series(False, index=diagnostics.index, dtype=bool)
 
-    metrics = diagnostics.loc[
-        :, ["market_correlation", "vr24", "reverting_window_share"]
-    ].apply(pd.to_numeric, errors="coerce")
+    metrics = diagnostics.loc[:, ["market_correlation", "vr24", "reverting_window_share"]].apply(
+        pd.to_numeric, errors="coerce"
+    )
     finite = metrics.apply(np.isfinite).all(axis=1)
     return (
         finite
@@ -213,7 +213,9 @@ def select_trade_universe(
 def _has_required_return_columns(
     returns: pd.DataFrame, reference: tuple[str, ...], candidates: tuple[str, ...]
 ) -> bool:
-    return isinstance(returns, pd.DataFrame) and set((*reference, *candidates)).issubset(returns.columns)
+    return isinstance(returns, pd.DataFrame) and set((*reference, *candidates)).issubset(
+        returns.columns
+    )
 
 
 def _is_finite_nonconstant(values: pd.Series) -> bool:
