@@ -63,27 +63,43 @@ def normalized_action_provenance(
         key = _safe_action_key(raw_key)
         if key is None:
             continue
-        normalized[key] = ModelProvenance(
-            provider=_safe_metadata(
-                _field(raw_provenance, "provider"),
-                "unknown-provider",
-            ),
-            model=_safe_metadata(
-                _field(raw_provenance, "model"),
-                "unknown-model",
-            ),
-            prompt_version=_safe_metadata(
-                _field(raw_provenance, "prompt_version"),
-                "unknown-prompt-version",
-            ),
-        )
+        normalized[key] = _safe_provenance(raw_provenance)
     return normalized
+
+
+def normalized_action_provenance_sequence(
+    service: object,
+) -> tuple[ModelProvenance, ...]:
+    provenance_method = getattr(service, "action_provenance_sequence", None)
+    if not callable(provenance_method):
+        return ()
+    try:
+        supplied = provenance_method()
+    except Exception:
+        return ()
+    if not isinstance(supplied, Sequence) or isinstance(
+        supplied,
+        (str, bytes, bytearray),
+    ):
+        return ()
+    return tuple(_safe_provenance(item) for item in supplied)
 
 
 def _field(item: object, field: str) -> object:
     if isinstance(item, Mapping):
         return item.get(field)
     return getattr(item, field, None)
+
+
+def _safe_provenance(value: object) -> ModelProvenance:
+    return ModelProvenance(
+        provider=_safe_metadata(_field(value, "provider"), "unknown-provider"),
+        model=_safe_metadata(_field(value, "model"), "unknown-model"),
+        prompt_version=_safe_metadata(
+            _field(value, "prompt_version"),
+            "unknown-prompt-version",
+        ),
+    )
 
 
 def _safe_action_key(value: object) -> ActionKey | None:

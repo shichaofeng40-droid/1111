@@ -2,7 +2,7 @@
 
 ## TDD Record
 
-All five review rounds were implemented test-first. Failing regressions were
+All six review rounds were implemented test-first. Failing regressions were
 observed before production changes for bankruptcy and intrabar adverse equity,
 held-position missing prices, rejected flat-candidate orders, next-open exits
 after universe removal, future events, result accounting ledgers, external
@@ -29,6 +29,12 @@ all returned actions inherited one trace row's provenance, and DeepSeek marked
 Flash/reviewer responses successful before validating the complete
 `RiskAction` schema. A separate RED case showed duplicate actions accumulating
 in active replay.
+
+The final-round RED run proved that the active gate reused legacy
+`neutral`-anywhere behavior, allowing a non-candidate neutral action to replace
+an older safe block. It also proved that two returned actions with the same
+`ActionKey` inherited one mapping entry even when the new batch and old active
+action came from different models.
 
 ## Implemented
 
@@ -75,7 +81,8 @@ in active replay.
   replaces a symbol's prior set only when it contains a currently policy-valid
   action. Expired, wrong-direction, and unknown-symbol actions remain visible
   for that decision's audit but cannot enter active state or remove an older
-  safe action.
+  safe action. The active-specific gate also requires `neutral` to reference a
+  current long/short candidate; public `evaluate()` keeps its legacy behavior.
 - `evaluate()` retains its candidate-filtered Task 6 contract.
   `evaluate_for_audit()` returns complete schema-valid provider, memory-cache,
   disk-cache, and active results so the backtest alone audits expiry, unknown
@@ -94,6 +101,10 @@ in active replay.
   rejected outer audit rows use that action's provider/model/prompt across new
   batches, active replay, and memory/disk cache; custom services without the
   mapping retain deterministic fallback metadata.
+- The service additionally exposes a safe provenance sequence aligned with the
+  current returned action order. Outer audit prefers this occurrence source, so
+  identical `ActionKey` values from a new batch and old active state retain
+  separate provider/model/prompt attribution.
 - New cache records use strict provenance fields. Legacy three-field JSONL
   records remain readable with explicit unknown provenance, while unexpected
   top-level or nested fields are rejected.
@@ -116,14 +127,14 @@ in active replay.
 ## Verification
 
 - `.venv/bin/python -m pytest -q tests/test_model_filter.py tests/test_backtest.py tests/test_backtest_universe.py`
-  - `157 passed in 114.52s`
+  - `159 passed in 63.81s`
 - `.venv/bin/python -m pytest -q`
-  - `258 passed in 219.55s`
+  - `260 passed in 107.59s`
 - `.venv/bin/python -m ruff check src tests`
   - `All checks passed!`
-- `.venv/bin/python -m ruff format --check` on all fifth-round changed Python
+- `.venv/bin/python -m ruff format --check` on all final-round changed Python
   files
-  - `10 files already formatted`
+  - `4 files already formatted`
 - `git diff --check`
   - no whitespace errors
 

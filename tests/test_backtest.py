@@ -1409,6 +1409,130 @@ def test_invalid_new_batch_action_cannot_replace_valid_active_action(
     assert replay_actions == {"BTCUSDT": "block_new"}
 
 
+def test_non_candidate_neutral_is_audited_without_replacing_active_block(
+    tmp_path: Path,
+) -> None:
+    as_of = pd.Timestamp("2026-01-05T00:00:00Z")
+
+    class Provider:
+        provider_name = "fixture-provider"
+        prompt_version = "fixture-prompt-v1"
+
+        def __init__(self) -> None:
+            self.model_name = "model-a"
+            self.response = [
+                model_action(
+                    action="block_new",
+                    as_of=as_of,
+                    valid_hours=12,
+                )
+            ]
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            return self.response
+
+    provider = Provider()
+    service = ModelRiskService(
+        ModelConfig(),
+        [provider],
+        cache_path=tmp_path / "model-cache.jsonl",
+    )
+    model_actions(
+        [{"published_at": as_of, "headline": "Initial"}],
+        {"BTCUSDT": "long"},
+        as_of,
+        service,
+    )
+    provider.model_name = "model-b"
+    provider.response = [
+        model_action(
+            action="neutral",
+            as_of=as_of + timedelta(hours=1),
+            valid_hours=12,
+        )
+    ]
+
+    current_actions, _, current_audit = model_actions(
+        [{"published_at": as_of + timedelta(hours=1), "headline": "Neutral update"}],
+        {"BTCUSDT": "flat"},
+        as_of + timedelta(hours=1),
+        service,
+    )
+    replay_actions, _, replay_audit = model_actions(
+        [],
+        {"BTCUSDT": "long"},
+        as_of + timedelta(hours=2),
+        service,
+    )
+
+    assert current_actions == {}
+    assert {row["reason"] for row in current_audit if row["status"] == "invalid"} == {
+        "symbol_not_candidate"
+    }
+    assert replay_actions == {"BTCUSDT": "block_new"}
+    replay_validated = next(row for row in replay_audit if row["status"] == "validated")
+    assert replay_validated["model"] == "model-a"
+
+
+def test_same_action_key_rejections_keep_new_and_active_provenance(
+    tmp_path: Path,
+) -> None:
+    as_of = pd.Timestamp("2026-01-05T00:00:00Z")
+    shared_action = model_action(
+        action="block_new",
+        as_of=as_of,
+        valid_hours=12,
+    )
+
+    class Provider:
+        provider_name = "fixture-provider"
+        prompt_version = "fixture-prompt-v1"
+
+        def __init__(self) -> None:
+            self.model_name = "model-a"
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            return [shared_action]
+
+    provider = Provider()
+    service = ModelRiskService(
+        ModelConfig(),
+        [provider],
+        cache_path=tmp_path / "model-cache.jsonl",
+    )
+    model_actions(
+        [{"published_at": as_of, "headline": "Initial"}],
+        {"BTCUSDT": "long"},
+        as_of,
+        service,
+    )
+    provider.model_name = "model-b"
+
+    current_actions, _, current_audit = model_actions(
+        [{"published_at": as_of + timedelta(hours=1), "headline": "Duplicate update"}],
+        {"BTCUSDT": "flat"},
+        as_of + timedelta(hours=1),
+        service,
+    )
+    replay_actions, _, replay_audit = model_actions(
+        [],
+        {"BTCUSDT": "long"},
+        as_of + timedelta(hours=2),
+        service,
+    )
+
+    rejected = [row for row in current_audit if row["status"] == "invalid"]
+    assert current_actions == {}
+    assert [row["reason"] for row in rejected] == [
+        "symbol_not_candidate",
+        "symbol_not_candidate",
+    ]
+    assert [row["model"] for row in rejected] == ["model-b", "model-a"]
+    assert replay_actions == {"BTCUSDT": "block_new"}
+    replay_validated = next(row for row in replay_audit if row["status"] == "validated")
+    assert replay_validated["model"] == "model-a"
+
+
 def test_outer_model_validation_accepts_an_existing_risk_action() -> None:
     action = RiskAction.model_validate(model_action())
 

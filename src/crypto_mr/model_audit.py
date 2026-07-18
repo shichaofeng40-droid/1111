@@ -10,6 +10,7 @@ import pandas as pd
 from crypto_mr.model_action_validation import safe_raw_action, validate_model_action
 from crypto_mr.model_filter.audit import (
     normalized_action_provenance,
+    normalized_action_provenance_sequence,
     normalized_attempt_trace,
 )
 from crypto_mr.model_filter.evaluation import (
@@ -107,6 +108,7 @@ def model_actions(
 
     latency_ms = max(0.0, (time.monotonic() - started_at) * 1_000.0)
     action_provenance = normalized_action_provenance(model_service)
+    occurrence_provenance = normalized_action_provenance_sequence(model_service)
     trace_rows = _attempt_audit_rows(
         model_service,
         timestamp=timestamp,
@@ -164,12 +166,15 @@ def model_actions(
     rows: list[dict[str, object]] = []
     audit_rows: list[dict[str, object]] = list(trace_rows)
     row_actions: set[tuple[str, str]] = set()
-    for item in evaluated:
+    for index, item in enumerate(evaluated):
         validation = validate_model_action(item, candidates, timestamp)
         action_metadata = _action_metadata(
             validation.parsed_action,
             action_provenance,
             result_metadata,
+            occurrence=(
+                occurrence_provenance[index] if index < len(occurrence_provenance) else None
+            ),
         )
         if validation.action is None:
             audit_rows.append(
@@ -233,7 +238,15 @@ def _action_metadata(
     action: RiskAction | None,
     provenance: Mapping[ActionKey, ModelProvenance],
     fallback: Mapping[str, str],
+    *,
+    occurrence: ModelProvenance | None,
 ) -> dict[str, str]:
+    if occurrence is not None:
+        return {
+            "provider": occurrence.provider,
+            "model": occurrence.model,
+            "prompt_version": occurrence.prompt_version,
+        }
     if action is None:
         return dict(fallback)
     supplied = provenance.get(action_key(action))
