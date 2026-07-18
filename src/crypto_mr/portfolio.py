@@ -293,6 +293,10 @@ def apply_event_actions(
     max_net_exposure: float = 0.10,
 ) -> pd.Series:
     """Apply validated risk reductions without changing direction or increasing risk."""
+    if isinstance(weights, pd.Series) and weights.index.has_duplicates:
+        unique_index = weights.index[~weights.index.duplicated(keep="first")]
+        return pd.Series(0.0, index=unique_index, dtype=float)
+
     adjusted = _finite_weights(weights)
     if not isinstance(actions, Mapping):
         return _limit_net_exposure(adjusted, max_net_exposure)

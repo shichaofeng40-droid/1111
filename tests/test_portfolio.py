@@ -477,3 +477,18 @@ def test_event_actions_return_all_zero_for_ambiguous_or_nonfinite_weights(
     adjusted = apply_event_actions(weights, {"BTCUSDT": "neutral"})
 
     assert adjusted.eq(0.0).all()
+
+
+@pytest.mark.parametrize("action", ["reduce_long", "reduce_short", "block_new"])
+def test_event_actions_return_deduplicated_zero_before_processing_actions(
+    action: str,
+) -> None:
+    weights = pd.Series(
+        [0.05, -0.05, 0.10],
+        index=["BTCUSDT", "ETHUSDT", "BTCUSDT"],
+    )
+    expected = pd.Series(0.0, index=["BTCUSDT", "ETHUSDT"])
+
+    adjusted = apply_event_actions(weights, {"BTCUSDT": action})
+
+    pd.testing.assert_series_equal(adjusted, expected)

@@ -87,3 +87,34 @@ action values. The GREEN run after the minimal portfolio-only fix passed all
 - `.venv/bin/python -m ruff format --check src/crypto_mr/portfolio.py
   tests/test_portfolio.py`: passed
 - `git diff --check`: passed
+
+## Duplicate-Index Early-Return Repair
+
+`apply_event_actions` now detects duplicate weight indexes before validating or
+processing any action. It returns an all-zero Series whose index keeps only the
+first occurrence of each symbol in original order. This prevents
+`reduce_long`, `reduce_short`, and `block_new` from reading ambiguous duplicate
+labels.
+
+### Duplicate-Index TDD Record
+
+The RED run used:
+
+- `.venv/bin/python -m pytest
+  tests/test_portfolio.py::test_event_actions_return_deduplicated_zero_before_processing_actions
+  -v`
+- Result: 3 failed as expected. Both reduction actions raised pandas'
+  ambiguous truth-value error, while blocking returned three rows instead of
+  the required two-row deduplicated Series.
+
+After adding the entry-point early return, the same focused run passed all
+three action variants.
+
+### Duplicate-Index Final Verification
+
+- `.venv/bin/python -m pytest tests/test_portfolio.py -q`: 38 passed
+- `.venv/bin/python -m pytest -q`: 101 passed
+- `.venv/bin/python -m ruff check .`: passed
+- `.venv/bin/python -m ruff format --check src/crypto_mr/portfolio.py
+  tests/test_portfolio.py`: passed
+- `git diff --check`: passed
