@@ -1,0 +1,174 @@
+import hashlib
+import json
+from datetime import datetime
+from pathlib import Path
+
+from crypto_mr.config import ModelConfig
+from crypto_mr.model_filter.providers import ModelProvider, public_events
+from crypto_mr.model_filter.schema import RiskAction
+
+
+DEFAULT_CACHE_PATH = Path("data/model_cache.jsonl")
+
+
+class ModelRiskService:
+    def __init__(
+        self,
+        config: ModelConfig,
+        providers: list[ModelProvider],
+        *,
+        cache_path: Path = DEFAULT_CACHE_PATH,
+    ) -> None:
+        self.config = config
+        self.providers = providers
+        self.cache_path = cache_path
+        self._batch_results: dict[str, tuple[RiskAction, ...]] = {}
+
+    def evaluate(
+        self,
+        events: list[dict[str, object]],
+        candidates: dict[str, str],
+        as_of: datetime,
+    ) -> list[RiskAction]:
+        if self.config.mode == "off" or not events:
+            return []
+        try:
+            input_hash = event_batch_hash(events)
+        except (TypeError, ValueError):
+            return []
+
+        if input_hash in self._batch_results:
+            return self._filter_actions(
+                self._batch_results[input_hash],
+                candidates,
+                as_of,
+            )
+
+        cached = self._read_cache(input_hash, as_of)
+        if cached is not None:
+            self._batch_results[input_hash] = tuple(cached)
+            return self._filter_actions(cached, candidates, as_of)
+
+        for provider in self.providers:
+            try:
+                raw = provider.analyze(events)
+                if not isinstance(raw, list):
+                    raise TypeError("provider output must be a list")
+                actions = [RiskAction.model_validate(item) for item in raw]
+                self._batch_results[input_hash] = tuple(actions)
+                self._write_cache(input_hash, actions, as_of)
+                return self._filter_actions(actions, candidates, as_of)
+            except Exception:
+                continue
+        self._batch_results[input_hash] = ()
+        return []
+
+    def _read_cache(
+        self,
+        input_hash: str,
+        as_of: datetime,
+    ) -> list[RiskAction] | None:
+        try:
+            lines = self.cache_path.read_text(encoding="utf-8").splitlines()
+        except (FileNotFoundError, OSError):
+            return None
+        for line in reversed(lines):
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict) or record.get("input_hash") != input_hash:
+                    continue
+                if set(record) != {"input_hash", "expires_at", "actions"}:
+                    return None
+                expires_at = datetime.fromisoformat(
+                    str(record["expires_at"]).replace("Z", "+00:00")
+                )
+                if expires_at <= as_of or not isinstance(record["actions"], list):
+                    return None
+                actions = [
+                    RiskAction.model_validate(item) for item in record["actions"]
+                ]
+                active = self._unexpired(actions, as_of)
+                return active or None
+            except (KeyError, TypeError, ValueError):
+                return None
+        return None
+
+    def _write_cache(
+        self,
+        input_hash: str,
+        actions: list[RiskAction],
+        as_of: datetime,
+    ) -> None:
+        active = self._unexpired(actions, as_of)
+        if not active:
+            return
+        record = {
+            "input_hash": input_hash,
+            "expires_at": max(action.valid_until for action in active).isoformat(),
+            "actions": [action.model_dump(mode="json") for action in active],
+        }
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.cache_path.open("a", encoding="utf-8") as cache_file:
+                cache_file.write(
+                    json.dumps(
+                        record,
+                        ensure_ascii=True,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+                cache_file.write("\n")
+        except OSError:
+            return
+
+    @staticmethod
+    def _unexpired(
+        actions: list[RiskAction],
+        as_of: datetime,
+    ) -> list[RiskAction]:
+        active = []
+        for action in actions:
+            try:
+                if action.valid_until > as_of:
+                    active.append(action)
+            except TypeError:
+                continue
+        return active
+
+    @classmethod
+    def _filter_actions(
+        cls,
+        actions: list[RiskAction] | tuple[RiskAction, ...],
+        candidates: dict[str, str],
+        as_of: datetime,
+    ) -> list[RiskAction]:
+        return [
+            action
+            for action in cls._unexpired(list(actions), as_of)
+            if cls._allowed_for_candidate(action, candidates)
+        ]
+
+    @staticmethod
+    def _allowed_for_candidate(
+        action: RiskAction,
+        candidates: dict[str, str],
+    ) -> bool:
+        side = candidates.get(action.symbol)
+        if action.action == "neutral":
+            return True
+        if action.action == "block_new":
+            return side in {"long", "short"}
+        if action.action == "reduce_long":
+            return side == "long"
+        return action.action == "reduce_short" and side == "short"
+
+
+def event_batch_hash(events: list[dict[str, object]]) -> str:
+    canonical = json.dumps(
+        public_events(events),
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
