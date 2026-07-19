@@ -24,3 +24,9 @@ reports/
 .DS_Store
 .idea/
 .vscode/
+
+# Local worktrees
+.worktrees/
+
+# Superpowers task ledger
+.superpowers/

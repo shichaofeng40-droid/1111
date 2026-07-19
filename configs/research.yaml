@@ -1,0 +1,79 @@
+universe:
+  core:
+    - BTCUSDT
+    - ETHUSDT
+    - XRPUSDT
+    - DOGEUSDT
+    - LINKUSDT
+    - SUIUSDT
+    - LTCUSDT
+  conditional:
+    - SOLUSDT
+    - BNBUSDT
+  experimental:
+    - 1000PEPEUSDT
+  reference_candidates:
+    - BTCUSDT
+    - ETHUSDT
+    - BNBUSDT
+    - SOLUSDT
+    - XRPUSDT
+    - DOGEUSDT
+    - ADAUSDT
+    - TRXUSDT
+    - LINKUSDT
+    - LTCUSDT
+    - BCHUSDT
+    - AVAXUSDT
+    - DOTUSDT
+    - ETCUSDT
+    - NEARUSDT
+    - SUIUSDT
+  experimental_enabled: false
+  max_active: 7
+  min_active: 6
+  reference_limit: 15
+  reference_minimum: 8
+  listing_days: 180
+  median_daily_quote_volume: 50000000
+  p10_daily_quote_volume: 20000000
+  max_missing_rate: 0.005
+  min_market_correlation: 0.75
+  max_vr24: 1.0
+  min_reverting_window_share: 0.60
+signal:
+  beta_hours: 720
+  residual_hours: 24
+  scale_hours: 72
+  entry_z: 1.5
+  exit_z: 0.3
+  max_holding_hours: 48
+  fast_ma_hours: 24
+  slow_ma_hours: 96
+risk:
+  max_positions_per_side: 3
+  min_positions_per_side: 2
+  max_symbol_weight: 0.15
+  max_gross_exposure: 1.50
+  stressed_gross_exposure: 0.75
+  max_net_exposure: 0.10
+  meme_cluster_weight: 0.15
+  jump_sigma: 6.0
+  jump_block_hours: 24
+costs:
+  taker_bps: 5.0
+  slippage_bps: 2.0
+  funding_reduce_bps: 2.0
+  funding_block_bps: 5.0
+model:
+  mode: cloud
+  cloud_provider: deepseek
+  deepseek_base_url: https://api.deepseek.com/v1
+  qwen_base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  openai_base_url: https://api.openai.com/v1
+  local_base_url: http://127.0.0.1:8080/v1
+  deepseek_fast_model: deepseek-v4-flash
+  deepseek_review_model: deepseek-v4-pro
+  qwen_model: qwen3.7-plus
+  local_model: Qwen3.5-9B-MLX-4bit
+  timeout_seconds: 15.0
