@@ -6,22 +6,24 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
     import pandas as pd
 
+    from crypto_mr.artifacts import AtomicOutputDirectory
     from crypto_mr.config import AppConfig
     from crypto_mr.types import MarketData
     from crypto_mr.walk_forward import WalkForwardResult
 
 
 MODEL_MODES = ("off", "cloud", "local")
-GENERIC_ERROR_MESSAGE = "输入、配置或本地数据无效；请检查 manifest、输出目录是否非空和参数"
+T = TypeVar("T")
 
 
 class CliError(ValueError):
@@ -67,9 +69,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except CliError as error:
         print(f"错误 [{error.code}]: {error.safe_message}", file=sys.stderr)
         return 1
-    except (OSError, ValueError):
-        print(f"错误 [command_failed]: {GENERIC_ERROR_MESSAGE}", file=sys.stderr)
-        return 1
 
 
 def _add_research_arguments(
@@ -87,14 +86,84 @@ def _add_research_arguments(
     )
 
 
+def _call_with_cli_error(
+    operation: Callable[[], T],
+    *,
+    errors: tuple[type[Exception], ...],
+    code: str,
+    message: str,
+) -> T:
+    try:
+        return operation()
+    except errors as error:
+        raise CliError(code, message) from error
+
+
+def _load_cli_config(path: Path) -> AppConfig:
+    import yaml
+
+    from crypto_mr.config import load_config
+
+    return _call_with_cli_error(
+        lambda: load_config(path),
+        errors=(OSError, ValueError, yaml.YAMLError),
+        code="config_error",
+        message="配置文件校验失败",
+    )
+
+
+def _load_cli_market(path: Path) -> MarketData:
+    from crypto_mr.data import load_market_directory
+
+    return _call_with_cli_error(
+        lambda: load_market_directory(path),
+        errors=(OSError, ValueError),
+        code="data_error",
+        message="本地市场数据校验失败",
+    )
+
+
+@contextmanager
+def _output_directory(
+    destination: Path,
+) -> Iterator[tuple[AtomicOutputDirectory, Path]]:
+    from crypto_mr.artifacts import AtomicOutputDirectory
+
+    transaction = AtomicOutputDirectory(destination)
+    try:
+        temporary = transaction.__enter__()
+    except (OSError, ValueError) as error:
+        raise CliError(
+            "output_error",
+            "输出目录校验或写入失败",
+        ) from error
+    try:
+        yield transaction, temporary
+    except BaseException:
+        transaction.__exit__(*sys.exc_info())
+        raise
+    else:
+        transaction.__exit__(None, None, None)
+
+
+def _write_cli_output(operation: Callable[[], None]) -> None:
+    _call_with_cli_error(
+        operation,
+        errors=(OSError, ValueError),
+        code="output_error",
+        message="输出目录校验或写入失败",
+    )
+
+
+def _commit_cli_output(transaction: AtomicOutputDirectory) -> None:
+    _write_cli_output(transaction.commit)
+
+
 def _download(args: argparse.Namespace) -> int:
     import pandas as pd
 
-    from crypto_mr.artifacts import AtomicOutputDirectory
-    from crypto_mr.config import load_config
     from crypto_mr.data import (
         BinancePublicClient,
-        load_market_directory,
         validate_hourly_frame,
         write_market_directory,
     )
@@ -103,14 +172,13 @@ def _download(args: argparse.Namespace) -> int:
     end = _utc_date(args.end, "end")
     if start >= end:
         raise CliError("invalid_date_range", "start 必须早于 end，且 end 为排他边界")
-    config = load_config(args.config)
+    config = _load_cli_config(args.config)
     symbols = _download_symbols(config)
     downloaded_at = pd.Timestamp.now(tz="UTC")
     start_ms = int(start.timestamp() * 1000)
     end_ms = int(end.timestamp() * 1000)
 
-    transaction = AtomicOutputDirectory(args.output)
-    with transaction as temporary:
+    with _output_directory(args.output) as (transaction, temporary):
         client = BinancePublicClient()
         expected_index: pd.DatetimeIndex | None = None
         for symbol in symbols:
@@ -124,80 +192,125 @@ def _download(args: argparse.Namespace) -> int:
             )
             if klines.empty:
                 raise CliError("empty_klines", "kline download is empty")
-            validate_hourly_frame(klines)
-            _validate_hourly_coverage(klines.index, start, end, f"{symbol} klines")
+            _call_with_cli_error(
+                lambda: (
+                    validate_hourly_frame(klines),
+                    _validate_hourly_coverage(
+                        klines.index,
+                        start,
+                        end,
+                        f"{symbol} klines",
+                    ),
+                ),
+                errors=(ValueError,),
+                code="download_data_error",
+                message="下载市场数据校验失败",
+            )
             if expected_index is None:
                 expected_index = klines.index
             elif not expected_index.equals(klines.index):
-                raise ValueError(f"{symbol} kline index does not align with the market panel")
+                raise CliError(
+                    "download_data_error",
+                    "下载市场数据校验失败",
+                )
 
             funding = _retry_public_fetch(
                 lambda symbol=symbol: client.fetch_funding(symbol, start_ms, end_ms)
             )
-            _validate_download_bounds(funding.index, start, end, f"{symbol} funding")
-            write_market_directory(
-                temporary,
-                symbol,
-                klines,
-                funding,
-                downloaded_at=downloaded_at,
+            _call_with_cli_error(
+                lambda: _validate_download_bounds(
+                    funding.index,
+                    start,
+                    end,
+                    f"{symbol} funding",
+                ),
+                errors=(ValueError,),
+                code="download_data_error",
+                message="下载市场数据校验失败",
             )
-        load_market_directory(temporary)
-        transaction.commit()
+            _write_cli_output(
+                lambda: write_market_directory(
+                    temporary,
+                    symbol,
+                    klines,
+                    funding,
+                    downloaded_at=downloaded_at,
+                )
+            )
+        _load_cli_market(temporary)
+        _commit_cli_output(transaction)
     return 0
 
 
 def _backtest(args: argparse.Namespace) -> int:
     from crypto_mr.artifacts import (
-        AtomicOutputDirectory,
         write_backtest_artifacts,
         write_json,
         write_yaml,
     )
     from crypto_mr.backtest import run_backtest
-    from crypto_mr.data import load_market_directory
     from crypto_mr.model_filter import ModelRiskService
     from crypto_mr.model_filter.providers import create_providers
 
     config = _resolved_config(args.config, args.model_mode)
     events = _load_events(args.events)
-    transaction = AtomicOutputDirectory(args.output)
-    with transaction as temporary:
-        market_data = load_market_directory(args.data)
+    with _output_directory(args.output) as (transaction, temporary):
+        market_data = _load_cli_market(args.data)
         model_service = None
         if config.model.mode != "off":
-            providers = create_providers(config.model, environment="research")
-            model_service = ModelRiskService(
-                config.model,
-                providers,
-                cache_path=_model_cache_path(args.output),
+            providers = _call_with_cli_error(
+                lambda: create_providers(config.model, environment="research"),
+                errors=(OSError, ValueError, RuntimeError),
+                code="model_error",
+                message="事件模型初始化失败",
             )
-        result = run_backtest(
-            market_data,
-            config,
-            events=events,
-            model_service=model_service,
+            model_service = _call_with_cli_error(
+                lambda: ModelRiskService(
+                    config.model,
+                    providers,
+                    cache_path=_model_cache_path(args.output),
+                ),
+                errors=(OSError, ValueError, RuntimeError),
+                code="model_error",
+                message="事件模型初始化失败",
+            )
+        result = _call_with_cli_error(
+            lambda: run_backtest(
+                market_data,
+                config,
+                events=events,
+                model_service=model_service,
+            ),
+            errors=(OSError, ValueError, RuntimeError),
+            code="backtest_error",
+            message="回测研究执行失败",
         )
         symbols = tuple(str(symbol) for symbol in market_data.close.columns)
-        write_backtest_artifacts(temporary, result, symbols)
-        write_yaml(temporary / "resolved_config.yaml", config.model_dump(mode="json"))
-        write_json(
-            temporary / "run_manifest.json",
-            _run_manifest(
-                command="backtest",
-                data_path=args.data,
-                model_mode=config.model.mode,
-                terminal=_terminal_manifest(result),
-            ),
-        )
-        transaction.commit()
+
+        def write_outputs() -> None:
+            write_backtest_artifacts(temporary, result, symbols)
+            write_yaml(
+                temporary / "resolved_config.yaml",
+                config.model_dump(mode="json"),
+            )
+            write_json(
+                temporary / "run_manifest.json",
+                _run_manifest(
+                    command="backtest",
+                    data_path=args.data,
+                    model_mode=config.model.mode,
+                    terminal=_terminal_manifest(result),
+                ),
+            )
+
+        _write_cli_output(write_outputs)
+        _commit_cli_output(transaction)
     return 0
 
 
 def _walk_forward(args: argparse.Namespace) -> int:
-    from crypto_mr.artifacts import AtomicOutputDirectory, write_json, write_yaml
+    from crypto_mr.artifacts import write_json, write_yaml
     from crypto_mr.baselines import run_baselines
-    from crypto_mr.data import load_market_directory
     from crypto_mr.walk_forward import run_walk_forward
 
     config = _resolved_config(args.config, args.model_mode)
@@ -207,51 +320,69 @@ def _walk_forward(args: argparse.Namespace) -> int:
             "walk-forward effective model mode 必须为 off；"
             "当前不接受事件模型，可显式使用 --model-mode off 覆盖研究配置",
         )
-    transaction = AtomicOutputDirectory(args.output)
-    with transaction as temporary:
-        market_data = load_market_directory(args.data)
-        result = run_walk_forward(market_data, config)
-        final_fold = result.folds[-1]
-        selected_config = _selected_config(config, result.final_selected_params)
-        final_market = _slice_market_data(
-            market_data,
-            final_fold.split.test_start,
-            final_fold.split.test_end,
+    with _output_directory(args.output) as (transaction, temporary):
+        market_data = _load_cli_market(args.data)
+
+        def run_research() -> tuple[object, object, AppConfig, MarketData]:
+            result = run_walk_forward(market_data, config)
+            final_fold = result.folds[-1]
+            selected_config = _selected_config(config, result.final_selected_params)
+            final_market = _slice_market_data(
+                market_data,
+                final_fold.split.test_start,
+                final_fold.split.test_end,
+            )
+            return result, final_fold, selected_config, final_market
+
+        result, final_fold, selected_config, final_market = _call_with_cli_error(
+            run_research,
+            errors=(OSError, ValueError, RuntimeError),
+            code="walk_forward_error",
+            message="Walk-forward 研究执行失败",
         )
-        baselines = run_baselines(
-            final_market,
-            selected_config,
-            primary_result=result.final_test_result,
+        baselines = _call_with_cli_error(
+            lambda: run_baselines(
+                final_market,
+                selected_config,
+                primary_result=result.final_test_result,
+            ),
+            errors=(OSError, ValueError, RuntimeError),
+            code="baseline_error",
+            message="基准研究执行失败",
         )
-        _write_walk_forward_artifacts(
-            temporary,
-            result,
-            baselines,
-            final_market,
-        )
-        write_yaml(
-            temporary / "resolved_config.yaml",
-            selected_config.model_dump(mode="json"),
-        )
-        write_json(
-            temporary / "run_manifest.json",
-            {
-                **_run_manifest(
-                    command="walk-forward",
-                    data_path=args.data,
-                    model_mode=config.model.mode,
-                    terminal=_terminal_manifest(result.final_test_result),
-                ),
-                "baseline_period": {
-                    "start": final_fold.split.test_start.isoformat(),
-                    "end": final_fold.split.test_end.isoformat(),
+
+        def write_outputs() -> None:
+            _write_walk_forward_artifacts(
+                temporary,
+                result,
+                baselines,
+                final_market,
+            )
+            write_yaml(
+                temporary / "resolved_config.yaml",
+                selected_config.model_dump(mode="json"),
+            )
+            write_json(
+                temporary / "run_manifest.json",
+                {
+                    **_run_manifest(
+                        command="walk-forward",
+                        data_path=args.data,
+                        model_mode=config.model.mode,
+                        terminal=_terminal_manifest(result.final_test_result),
+                    ),
+                    "baseline_period": {
+                        "start": final_fold.split.test_start.isoformat(),
+                        "end": final_fold.split.test_end.isoformat(),
+                    },
+                    "baseline_statuses": {
+                        name: baseline.status for name, baseline in baselines.items()
+                    },
                 },
-                "baseline_statuses": {
-                    name: baseline.status for name, baseline in baselines.items()
-                },
-            },
-        )
-        transaction.commit()
+            )
+
+        _write_cli_output(write_outputs)
+        _commit_cli_output(transaction)
     return 0
 
 
@@ -329,9 +460,7 @@ def _write_walk_forward_artifacts(
 
 
 def _resolved_config(path: Path, model_mode: str | None) -> AppConfig:
-    from crypto_mr.config import load_config
-
-    config = load_config(path)
+    config = _load_cli_config(path)
     if model_mode is None:
         return config
     return config.model_copy(update={"model": config.model.model_copy(update={"mode": model_mode})})
@@ -411,7 +540,7 @@ def _retry_public_fetch(operation: Callable[[], pd.DataFrame]) -> pd.DataFrame:
                     "external_error",
                     "公共市场数据请求失败",
                 ) from error
-        except (httpx.HTTPError, RuntimeError) as error:
+        except (httpx.HTTPError, OSError, RuntimeError) as error:
             raise CliExternalError(
                 "external_error",
                 "公共市场数据请求失败",
@@ -422,8 +551,15 @@ def _retry_public_fetch(operation: Callable[[], pd.DataFrame]) -> pd.DataFrame:
 def _load_events(path: Path | None) -> list[dict[str, object]]:
     if path is None:
         return []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise CliError(
+            "events_error",
+            "events JSONL 读取失败",
+        ) from error
     events: list[dict[str, object]] = []
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
         try:

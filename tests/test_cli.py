@@ -4,6 +4,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -187,6 +188,36 @@ def test_cli_does_not_catch_or_print_programmer_assertions(
     assert sentinel not in capsys.readouterr().err
 
 
+def test_cli_does_not_catch_or_print_plain_handler_value_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import crypto_mr.cli as cli
+
+    sentinel = "PROGRAMMER_VALUE_ERROR_MUST_PROPAGATE"
+
+    def fail(_args: object) -> int:
+        raise ValueError(sentinel)
+
+    monkeypatch.setattr(cli, "_backtest", fail)
+
+    with pytest.raises(ValueError, match=sentinel):
+        cli.main(
+            [
+                "backtest",
+                "--config",
+                str(tmp_path / "config.yaml"),
+                "--data",
+                str(tmp_path / "data"),
+                "--output",
+                str(tmp_path / "output"),
+            ]
+        )
+
+    assert sentinel not in capsys.readouterr().err
+
+
 def test_cli_redacts_sensitive_public_network_errors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -227,6 +258,46 @@ def test_cli_redacts_sensitive_public_network_errors(
     assert exit_code != 0
     assert not output.exists()
     assert "[external_error]" in stderr
+    assert sentinel not in stderr
+
+
+def test_cli_sanitizes_public_client_os_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import crypto_mr.cli as cli
+
+    sentinel = "LOW_LEVEL_NETWORK_SECRET_MUST_NOT_BE_PRINTED"
+
+    class FailingPublicClient:
+        def fetch_klines(self, *args: object, **kwargs: object) -> pd.DataFrame:
+            raise OSError(sentinel)
+
+        def fetch_funding(self, *args: object, **kwargs: object) -> pd.DataFrame:
+            raise AssertionError("funding must not run after a network failure")
+
+    monkeypatch.setattr("crypto_mr.data.BinancePublicClient", FailingPublicClient)
+    output = tmp_path / "download"
+
+    exit_code = cli.main(
+        [
+            "download",
+            "--config",
+            str(CONFIG_PATH),
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-01-02",
+            "--output",
+            str(output),
+        ]
+    )
+
+    stderr = capsys.readouterr().err
+    assert exit_code == 1
+    assert not output.exists()
+    assert stderr == "错误 [external_error]: 公共市场数据请求失败\n"
     assert sentinel not in stderr
 
 
@@ -316,7 +387,7 @@ def test_backtest_rejects_existing_nonempty_output_without_overwriting(
     assert exit_code != 0
     assert sentinel.read_text(encoding="utf-8") == "unchanged"
     assert list(output.iterdir()) == [sentinel]
-    assert "非空" in capsys.readouterr().err
+    assert capsys.readouterr().err == "错误 [output_error]: 输出目录校验或写入失败\n"
 
 
 def test_backtest_rejects_missing_manifest_without_partial_run(
@@ -345,7 +416,31 @@ def test_backtest_rejects_missing_manifest_without_partial_run(
 
     assert exit_code != 0
     assert not output.exists()
-    assert "manifest" in capsys.readouterr().err.lower()
+    assert capsys.readouterr().err == "错误 [data_error]: 本地市场数据校验失败\n"
+
+
+def test_download_missing_config_returns_stable_safe_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from crypto_mr.cli import main
+
+    exit_code = main(
+        [
+            "download",
+            "--config",
+            str(tmp_path / "missing.yaml"),
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-01-02",
+            "--output",
+            str(tmp_path / "download"),
+        ]
+    )
+
+    assert exit_code != 0
+    assert capsys.readouterr().err == "错误 [config_error]: 配置文件校验失败\n"
 
 
 def test_backtest_rejects_non_object_jsonl_event(
@@ -484,6 +579,43 @@ def test_backtest_cloud_and_local_modes_build_services_without_mutating_config(
     )
     assert [service for _, _, service in runs] == services
     assert CONFIG_PATH.read_bytes() == source_config
+
+
+def test_backtest_expected_runtime_failure_is_sanitized(
+    tmp_path: Path,
+    cli_market_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import crypto_mr.cli as cli
+
+    sentinel = "BACKTEST_RUNTIME_SECRET_MUST_NOT_BE_PRINTED"
+
+    def fail(*args: object, **kwargs: object) -> object:
+        raise RuntimeError(sentinel)
+
+    monkeypatch.setattr("crypto_mr.backtest.run_backtest", fail)
+    output = tmp_path / "backtest"
+
+    exit_code = cli.main(
+        [
+            "backtest",
+            "--config",
+            str(CONFIG_PATH),
+            "--data",
+            str(cli_market_directory),
+            "--output",
+            str(output),
+            "--model-mode",
+            "off",
+        ]
+    )
+
+    stderr = capsys.readouterr().err
+    assert exit_code != 0
+    assert not output.exists()
+    assert stderr == "错误 [backtest_error]: 回测研究执行失败\n"
+    assert sentinel not in stderr
 
 
 def test_model_reason_and_cache_never_publish_provider_free_text_or_secrets(
@@ -1035,6 +1167,102 @@ def test_walk_forward_omitted_mode_respects_cloud_config(
     assert exit_code != 0
     assert not output.exists()
     assert "effective model mode" in capsys.readouterr().err
+
+
+def test_walk_forward_expected_runtime_failure_is_sanitized(
+    tmp_path: Path,
+    cli_market_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import crypto_mr.cli as cli
+
+    sentinel = "WALK_FORWARD_RUNTIME_SECRET_MUST_NOT_BE_PRINTED"
+
+    def fail(*args: object, **kwargs: object) -> object:
+        raise RuntimeError(sentinel)
+
+    monkeypatch.setattr("crypto_mr.walk_forward.run_walk_forward", fail)
+    output = tmp_path / "walk-forward"
+
+    exit_code = cli.main(
+        [
+            "walk-forward",
+            "--config",
+            str(CONFIG_PATH),
+            "--data",
+            str(cli_market_directory),
+            "--output",
+            str(output),
+            "--model-mode",
+            "off",
+        ]
+    )
+
+    stderr = capsys.readouterr().err
+    assert exit_code != 0
+    assert not output.exists()
+    assert stderr == "错误 [walk_forward_error]: Walk-forward 研究执行失败\n"
+    assert sentinel not in stderr
+
+
+def test_baseline_expected_runtime_failure_is_sanitized(
+    tmp_path: Path,
+    cli_market_directory: Path,
+    cli_market_data: MarketData,
+    cli_backtest_result: BacktestResult,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import crypto_mr.cli as cli
+
+    sentinel = "BASELINE_RUNTIME_SECRET_MUST_NOT_BE_PRINTED"
+    index = cli_market_data.close.index
+    walk_result = SimpleNamespace(
+        folds=(
+            SimpleNamespace(
+                split=SimpleNamespace(
+                    test_start=index[0],
+                    test_end=index[-1],
+                )
+            ),
+        ),
+        final_selected_params={},
+        final_test_result=cli_backtest_result,
+    )
+
+    def fake_walk_forward(*args: object, **kwargs: object) -> object:
+        return walk_result
+
+    def fail_baselines(*args: object, **kwargs: object) -> object:
+        raise RuntimeError(sentinel)
+
+    monkeypatch.setattr(
+        "crypto_mr.walk_forward.run_walk_forward",
+        fake_walk_forward,
+    )
+    monkeypatch.setattr("crypto_mr.baselines.run_baselines", fail_baselines)
+    output = tmp_path / "walk-forward"
+
+    exit_code = cli.main(
+        [
+            "walk-forward",
+            "--config",
+            str(CONFIG_PATH),
+            "--data",
+            str(cli_market_directory),
+            "--output",
+            str(output),
+            "--model-mode",
+            "off",
+        ]
+    )
+
+    stderr = capsys.readouterr().err
+    assert exit_code != 0
+    assert not output.exists()
+    assert stderr == "错误 [baseline_error]: 基准研究执行失败\n"
+    assert sentinel not in stderr
 
 
 @pytest.mark.parametrize("mode", ["cloud", "local"])

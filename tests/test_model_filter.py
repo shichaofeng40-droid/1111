@@ -1378,6 +1378,97 @@ def test_unsafe_legacy_cache_is_atomically_removed_before_provider_fallback(
     assert not list(tmp_path.glob(".model_cache.jsonl.*.tmp"))
 
 
+def test_failed_sanitation_replace_removes_contaminated_cache_before_append(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [{"headline": "replace failure event"}]
+    sentinel = "RAW_CACHE_SENTINEL_MUST_NOT_SURVIVE_REPLACE_FAILURE"
+    payload = action_payload()
+    payload["reason"] = sentinel
+    cache_path = tmp_path / "model_cache.jsonl"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "input_hash": event_batch_hash(events),
+                "expires_at": payload["valid_until"],
+                "actions": [payload],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def fail_replace(*args: object, **kwargs: object) -> None:
+        raise OSError("injected replace failure")
+
+    monkeypatch.setattr("crypto_mr.model_filter.cache.os.replace", fail_replace)
+    provider = FakeProvider([action_payload(action="block_new")])
+    service = ModelRiskService(ModelConfig(), [provider], cache_path=cache_path)
+
+    result = service.evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+
+    assert [action.action for action in result] == ["block_new"]
+    assert provider.calls == 1
+    if cache_path.exists():
+        cache_text = cache_path.read_text(encoding="utf-8")
+        assert sentinel not in cache_text
+        assert all(
+            json.loads(line)["cache_version"] == "model-risk-cache-v2"
+            for line in cache_text.splitlines()
+        )
+    assert not list(tmp_path.glob(".model_cache.jsonl.*.tmp"))
+
+
+def test_cache_is_disabled_when_unsafe_file_cannot_be_rewritten_or_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [{"headline": "unremovable cache event"}]
+    sentinel = "UNREMOVABLE_RAW_CACHE_SENTINEL"
+    payload = action_payload()
+    payload["reason"] = sentinel
+    cache_path = tmp_path / "model_cache.jsonl"
+    original = (
+        json.dumps(
+            {
+                "input_hash": event_batch_hash(events),
+                "expires_at": payload["valid_until"],
+                "actions": [payload],
+            }
+        )
+        + "\n"
+    )
+    cache_path.write_text(original, encoding="utf-8")
+    original_unlink = Path.unlink
+
+    def fail_replace(*args: object, **kwargs: object) -> None:
+        raise OSError("injected replace failure")
+
+    def fail_original_unlink(
+        path: Path,
+        missing_ok: bool = False,
+    ) -> None:
+        if path == cache_path:
+            raise OSError("injected removal failure")
+        original_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr("crypto_mr.model_filter.cache.os.replace", fail_replace)
+    monkeypatch.setattr(Path, "unlink", fail_original_unlink)
+    provider = FakeProvider([action_payload(action="block_new")])
+    service = ModelRiskService(ModelConfig(), [provider], cache_path=cache_path)
+
+    first = service.evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+    second = service.evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+
+    assert [action.action for action in first] == ["block_new"]
+    assert [action.action for action in second] == ["block_new"]
+    assert provider.calls == 1
+    assert cache_path.read_text(encoding="utf-8") == original
+    assert cache_path.read_text(encoding="utf-8").count(sentinel) == 1
+    assert not list(tmp_path.glob(".model_cache.jsonl.*.tmp"))
+
+
 @pytest.mark.parametrize(
     "record_update",
     [

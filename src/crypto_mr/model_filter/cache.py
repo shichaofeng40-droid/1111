@@ -32,6 +32,10 @@ class CacheRecord:
     evaluation: CachedEvaluation
 
 
+class CacheSafetyError(Exception):
+    """The cache path could not be proven safe for reuse or append."""
+
+
 def read_cached_evaluation(
     path: Path,
     namespace: str,
@@ -43,10 +47,10 @@ def read_cached_evaluation(
     except FileNotFoundError:
         return None
     except UnicodeError:
-        _atomic_rewrite(path, [])
+        _sanitize_or_fail_closed(path, [])
         return None
-    except OSError:
-        return None
+    except OSError as error:
+        raise CacheSafetyError("cache path could not be read safely") from error
 
     safe_records: list[dict[str, object]] = []
     latest_match: CachedEvaluation | None = None
@@ -73,8 +77,8 @@ def read_cached_evaluation(
         if parsed.namespace == namespace and parsed.input_hash == input_hash:
             latest_match = parsed.evaluation
 
-    if requires_rewrite and not _atomic_rewrite(path, safe_records):
-        return None
+    if requires_rewrite:
+        _sanitize_or_fail_closed(path, safe_records)
     if latest_match is None or latest_match.expires_at <= as_of:
         return None
     return latest_match
@@ -182,6 +186,7 @@ def _reject_json_constant(value: str) -> None:
 
 def _atomic_rewrite(path: Path, records: list[dict[str, object]]) -> bool:
     temporary_path: Path | None = None
+    descriptor: int | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(
@@ -190,7 +195,9 @@ def _atomic_rewrite(path: Path, records: list[dict[str, object]]) -> bool:
             dir=path.parent,
         )
         temporary_path = Path(temporary_name)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as cache_file:
+        cache_file = os.fdopen(descriptor, "w", encoding="utf-8")
+        descriptor = None
+        with cache_file:
             for record in records:
                 cache_file.write(
                     json.dumps(
@@ -207,6 +214,31 @@ def _atomic_rewrite(path: Path, records: list[dict[str, object]]) -> bool:
         os.replace(temporary_path, path)
         return True
     except OSError:
+        return False
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+            _best_effort_unlink(temporary_path)
+
+
+def _sanitize_or_fail_closed(
+    path: Path,
+    safe_records: list[dict[str, object]],
+) -> None:
+    if _atomic_rewrite(path, safe_records):
+        return
+    if _best_effort_unlink(path):
+        return
+    raise CacheSafetyError("unsafe cache path could not be sanitized")
+
+
+def _best_effort_unlink(path: Path) -> bool:
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError:
         return False

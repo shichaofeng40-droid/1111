@@ -7,6 +7,7 @@ from crypto_mr.config import ModelConfig
 from crypto_mr.model_filter.active_actions import ActiveActionBook
 from crypto_mr.model_filter.audit import ProviderAttempt
 from crypto_mr.model_filter.cache import (
+    CacheSafetyError,
     MODEL_CACHE_VERSION,
     append_cached_evaluation,
     read_cached_evaluation,
@@ -45,6 +46,7 @@ class ModelRiskService:
         self.providers = providers
         self.cache_path = cache_path
         self._cache_namespace = model_cache_namespace(config, providers)
+        self._disk_cache_enabled = True
         self._batch_results: dict[str, CachedEvaluation] = {}
         self._active = ActiveActionBook()
         self._attempts: tuple[ProviderAttempt, ...] = ()
@@ -185,12 +187,17 @@ class ModelRiskService:
             return memory_entry
         self._batch_results.pop(input_hash, None)
 
-        disk_entry = read_cached_evaluation(
-            self.cache_path,
-            self._cache_namespace,
-            input_hash,
-            as_of,
-        )
+        disk_entry = None
+        if self._disk_cache_enabled:
+            try:
+                disk_entry = read_cached_evaluation(
+                    self.cache_path,
+                    self._cache_namespace,
+                    input_hash,
+                    as_of,
+                )
+            except CacheSafetyError:
+                self._disk_cache_enabled = False
         if self._cache_usable(
             disk_entry,
             candidates,
@@ -223,12 +230,13 @@ class ModelRiskService:
                 provenance=evaluation.provenance,
             )
             self._batch_results[input_hash] = cached
-            append_cached_evaluation(
-                self.cache_path,
-                self._cache_namespace,
-                input_hash,
-                cached,
-            )
+            if self._disk_cache_enabled:
+                append_cached_evaluation(
+                    self.cache_path,
+                    self._cache_namespace,
+                    input_hash,
+                    cached,
+                )
         return evaluation
 
     @classmethod
