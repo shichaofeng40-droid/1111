@@ -4,11 +4,14 @@ import os
 import re
 import tempfile
 from collections.abc import Iterable
+from datetime import timedelta
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pandas as pd
 
+from crypto_mr.funding import MAX_FUNDING_OBSERVATION_GAP_HOURS
 from crypto_mr.types import MarketData
 
 
@@ -221,6 +224,7 @@ def load_market_directory(path: Path) -> MarketData:
         funding = read_parquet(funding_path)
         _validate_funding_frame(funding, symbol)
         _verify_frame_metadata(funding, funding_entry)
+        _validate_funding_coverage(funding, klines.index, symbol)
         market_frames[symbol] = {"klines": klines, "funding": funding}
 
     symbols = sorted(market_frames)
@@ -291,6 +295,32 @@ def _validate_funding_frame(frame: pd.DataFrame, symbol: str) -> None:
         raise ValueError(f"{symbol} funding timestamps must be UTC datetimes")
     if not frame.index.is_monotonic_increasing or frame.index.has_duplicates:
         raise ValueError(f"{symbol} funding timestamps must be unique and increasing")
+
+
+def _validate_funding_coverage(
+    funding: pd.DataFrame,
+    kline_index: pd.DatetimeIndex,
+    symbol: str,
+) -> None:
+    rates = pd.to_numeric(funding["funding_rate"], errors="coerce")
+    if funding.empty or rates.isna().any() or not np.isfinite(rates).all():
+        raise ValueError(f"{symbol} funding observations must be finite")
+    if kline_index.empty or not funding.index.isin(kline_index).all():
+        raise ValueError(f"{symbol} funding timestamps must lie on the kline index")
+
+    maximum_gap = timedelta(hours=MAX_FUNDING_OBSERVATION_GAP_HOURS)
+    if (
+        funding.index[0] - kline_index[0] > maximum_gap
+        or kline_index[-1] - funding.index[-1] > maximum_gap
+    ):
+        raise ValueError(
+            f"{symbol} funding observations must be within "
+            f"{MAX_FUNDING_OBSERVATION_GAP_HOURS} hours of data boundaries"
+        )
+    if len(funding.index) > 1 and (funding.index[1:] - funding.index[:-1] > maximum_gap).any():
+        raise ValueError(
+            f"{symbol} funding observation gap exceeds {MAX_FUNDING_OBSERVATION_GAP_HOURS} hours"
+        )
 
 
 def _validate_symbol(symbol: str) -> None:

@@ -79,6 +79,7 @@ class WalkForwardFoldResult:
     selected_params: dict[str, float | int]
     test_metrics: dict[str, object]
     test_result: BacktestResult
+    warmup_result: BacktestResult | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -98,6 +99,13 @@ class WalkForwardResult:
     @property
     def final_test_result(self) -> BacktestResult:
         return self.folds[-1].test_result
+
+    @property
+    def final_warmup_result(self) -> BacktestResult:
+        warmup_result = self.folds[-1].warmup_result
+        if warmup_result is None:
+            raise RuntimeError("final fold warmup result is unavailable")
+        return warmup_result
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -271,6 +279,7 @@ def run_walk_forward(
                 selected_params=dict(selection),
                 test_metrics=test_metrics,
                 test_result=test_only,
+                warmup_result=test_run,
             )
         )
     final = folds[-1]
@@ -290,9 +299,10 @@ def _select_stable_candidate(
     if not eligible:
         raise RuntimeError("all validation candidates were bankrupt before validation_end")
     stable = [params for params in eligible if _is_stable(params, scores, disqualified)]
-    candidates = stable or eligible
+    if not stable:
+        raise RuntimeError("eligible validation candidates exist but none are stable")
     return max(
-        candidates,
+        stable,
         key=lambda params: (
             scores[_parameter_key(params)],
             _neighbor_median(params, scores, disqualified),
@@ -340,11 +350,7 @@ def _selection_reason(
     if key in disqualified:
         return "disqualified_bankrupt_before_validation_end"
     if key == selected_key:
-        return (
-            "highest_validation_sharpe_among_stable_neighbors"
-            if _is_stable(params, scores, disqualified)
-            else "fallback_highest_validation_sharpe"
-        )
+        return "highest_validation_sharpe_among_stable_neighbors"
     return (
         "stable_not_selected" if _is_stable(params, scores, disqualified) else "unstable_neighbors"
     )
@@ -390,7 +396,8 @@ def _normalized_index(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
 
 def _validated_market_index(market_data: MarketData) -> pd.DatetimeIndex:
     reference: pd.DatetimeIndex | None = None
-    for name in ("open", "high", "low", "close", "quote_volume", "funding_rate"):
+    reference_columns: pd.Index | None = None
+    for name in ("open", "high", "low", "close", "quote_volume"):
         frame = getattr(market_data, name)
         if not isinstance(frame, pd.DataFrame):
             raise TypeError(f"{name} must be a DataFrame")
@@ -400,10 +407,25 @@ def _validated_market_index(market_data: MarketData) -> pd.DatetimeIndex:
             raise type(error)(f"{name} {error}") from error
         if reference is None:
             reference = normalized
+            reference_columns = frame.columns
         elif not normalized.equals(reference):
             raise ValueError(f"{name} must use the same index as open")
-    if reference is None:
+        elif not frame.columns.equals(reference_columns):
+            raise ValueError(f"{name} must use the same columns as open")
+    if reference is None or reference_columns is None:
         raise ValueError("market data has no frames")
+
+    funding = market_data.funding_rate
+    if not isinstance(funding, pd.DataFrame):
+        raise TypeError("funding_rate must be a DataFrame")
+    try:
+        funding_index = _normalized_index(funding.index)
+    except (TypeError, ValueError) as error:
+        raise type(error)(f"funding_rate {error}") from error
+    if not funding.columns.equals(reference_columns):
+        raise ValueError("funding_rate must use the same columns as open")
+    if not funding_index.isin(reference).all():
+        raise ValueError("funding_rate timestamps must be a subset of the market index")
     return reference
 
 

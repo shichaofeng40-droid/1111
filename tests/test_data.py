@@ -475,6 +475,107 @@ def test_load_market_directory_preserves_sparse_funding_timestamps(tmp_path: Pat
     assert market.funding_rate.loc[index[1], "ETHUSDT"] == 0.0002
 
 
+def test_load_market_directory_accepts_complete_eight_hour_funding_schedule(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "market"
+    index = pd.date_range("2026-01-01", periods=24, freq="h", tz="UTC", name="timestamp")
+    funding_index = index[::8]
+    klines = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "quote_volume": 100_000_000.0,
+        },
+        index=index,
+    )
+    write_market_directory(
+        root,
+        "BTCUSDT",
+        klines,
+        pd.DataFrame({"funding_rate": 0.0001}, index=funding_index),
+        downloaded_at="2026-01-02T00:00:00Z",
+    )
+
+    market = load_market_directory(root)
+
+    assert market.funding_rate.index.equals(funding_index)
+    assert market.funding_rate["BTCUSDT"].eq(0.0001).all()
+
+
+@pytest.mark.parametrize(
+    ("funding_index", "rates", "message"),
+    [
+        ([0, 16], [0.0001, 0.0001], "gap"),
+        ([13, 16], [0.0001, 0.0001], "boundaries"),
+        ([0, 8], [0.0001, 0.0001], "boundaries"),
+        ([0, 8, 16], [0.0001, float("inf"), 0.0001], "finite"),
+    ],
+)
+def test_load_market_directory_rejects_incomplete_or_invalid_funding_schedule(
+    tmp_path: Path,
+    funding_index: list[int],
+    rates: list[float],
+    message: str,
+) -> None:
+    root = tmp_path / "market"
+    index = pd.date_range("2026-01-01", periods=24, freq="h", tz="UTC", name="timestamp")
+    klines = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "quote_volume": 100_000_000.0,
+        },
+        index=index,
+    )
+    write_market_directory(
+        root,
+        "BTCUSDT",
+        klines,
+        pd.DataFrame({"funding_rate": rates}, index=index[funding_index]),
+        downloaded_at="2026-01-02T00:00:00Z",
+    )
+
+    with pytest.raises(ValueError, match=message):
+        load_market_directory(root)
+
+
+def test_load_market_directory_rejects_funding_timestamp_off_kline_grid(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "market"
+    index = pd.date_range("2026-01-01", periods=24, freq="h", tz="UTC", name="timestamp")
+    klines = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "quote_volume": 100_000_000.0,
+        },
+        index=index,
+    )
+    funding_index = pd.date_range(index[0], periods=3, freq="8h", name="timestamp")
+    funding_index = funding_index.delete(1).insert(
+        1,
+        pd.Timestamp("2026-01-01T08:30:00Z"),
+    )
+    write_market_directory(
+        root,
+        "BTCUSDT",
+        klines,
+        pd.DataFrame({"funding_rate": 0.0001}, index=funding_index),
+        downloaded_at="2026-01-02T00:00:00Z",
+    )
+
+    with pytest.raises(ValueError, match="kline index"):
+        load_market_directory(root)
+
+
 def _write_single_market(
     tmp_path: Path, symbol: str = "BTCUSDT", index: pd.DatetimeIndex | None = None
 ) -> Path:

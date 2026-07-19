@@ -419,12 +419,17 @@ def _precompute_signals(
     options: BacktestOptions,
 ) -> PrecomputedSignals:
     trend_builder = trend_scale if options.variant is StrategyVariant.MAIN else _unity_trend_scale
+    stress_builder = (
+        _unity_market_stress
+        if options.variant is StrategyVariant.MEAN_REVERSION_WITHOUT_TREND_FILTER
+        else market_stress
+    )
     return precompute_signals(
         close,
         funding_rate,
         cfg,
         trend_builder=trend_builder,
-        stress_builder=market_stress,
+        stress_builder=stress_builder,
     )
 
 
@@ -447,3 +452,8 @@ def _unity_trend_scale(close: pd.DataFrame, cfg: object) -> pd.DataFrame:
         {f"{symbol}_{side}": 1.0 for symbol in close.columns for side in ("long", "short")},
         index=close.index,
     )
+
+
+def _unity_market_stress(close: pd.DataFrame, cfg: object) -> pd.Series:
+    del cfg
+    return pd.Series(1.0, index=close.index, name="market_stress")

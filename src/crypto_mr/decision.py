@@ -6,6 +6,7 @@ import pandas as pd
 
 from crypto_mr.config import AppConfig
 from crypto_mr.execution import ExecutionConstraints
+from crypto_mr.funding import MAX_FUNDING_OBSERVATION_GAP_HOURS
 from crypto_mr.model_audit import ModelService, model_actions
 from crypto_mr.portfolio import (
     apply_event_actions,
@@ -67,7 +68,11 @@ def precompute_signals(
         },
         index=close.index,
     )
-    funding_bps = funding_rate.apply(pd.to_numeric, errors="coerce").ffill() * 10_000.0
+    funding_bps = (
+        funding_rate.apply(pd.to_numeric, errors="coerce")
+        .ffill(limit=MAX_FUNDING_OBSERVATION_GAP_HOURS)
+        .mul(10_000.0)
+    )
     trailing_vol = (
         returns.rolling(
             cfg.signal.scale_hours,

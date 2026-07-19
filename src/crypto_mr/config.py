@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +17,25 @@ FIXED_CORE = (
 )
 FIXED_CONDITIONAL = ("SOLUSDT", "BNBUSDT")
 FIXED_EXPERIMENTAL = ("1000PEPEUSDT",)
+DEFAULT_REFERENCE_CANDIDATES = (
+    "BTCUSDT",
+    "ETHUSDT",
+    "BNBUSDT",
+    "SOLUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "ADAUSDT",
+    "TRXUSDT",
+    "LINKUSDT",
+    "LTCUSDT",
+    "BCHUSDT",
+    "AVAXUSDT",
+    "DOTUSDT",
+    "ETCUSDT",
+    "NEARUSDT",
+    "SUIUSDT",
+)
+REFERENCE_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]+USDT$")
 
 
 class StrictModel(BaseModel):
@@ -26,6 +46,7 @@ class UniverseConfig(StrictModel):
     core: tuple[str, ...]
     conditional: tuple[str, ...]
     experimental: tuple[str, ...]
+    reference_candidates: tuple[str, ...] = DEFAULT_REFERENCE_CANDIDATES
     experimental_enabled: bool = False
     max_active: int = 7
     min_active: int = 6
@@ -47,6 +68,20 @@ class UniverseConfig(StrictModel):
             raise ValueError("conditional universe is fixed")
         if self.experimental != FIXED_EXPERIMENTAL:
             raise ValueError("experimental universe is fixed")
+        if any(
+            REFERENCE_SYMBOL_PATTERN.fullmatch(symbol) is None
+            for symbol in self.reference_candidates
+        ):
+            raise ValueError("reference_candidates must contain uppercase USDT perpetual symbols")
+        if len(set(self.reference_candidates)) != len(self.reference_candidates):
+            raise ValueError("reference_candidates must be unique")
+        if len(self.reference_candidates) < self.reference_minimum:
+            raise ValueError("reference_candidates must contain at least reference_minimum symbols")
+        trading_candidates = set(self.core).union(self.conditional)
+        if not trading_candidates.issubset(self.reference_candidates):
+            raise ValueError(
+                "reference_candidates must include all core and conditional candidates"
+            )
         if self.max_active != 7:
             raise ValueError("max_active is fixed at 7")
         if self.min_active != 6:

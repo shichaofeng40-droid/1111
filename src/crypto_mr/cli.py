@@ -311,6 +311,7 @@ def _backtest(args: argparse.Namespace) -> int:
 def _walk_forward(args: argparse.Namespace) -> int:
     from crypto_mr.artifacts import write_json, write_yaml
     from crypto_mr.baselines import run_baselines
+    from crypto_mr.metrics import slice_backtest_result
     from crypto_mr.walk_forward import run_walk_forward
 
     config = _resolved_config(args.config, args.model_mode)
@@ -329,7 +330,7 @@ def _walk_forward(args: argparse.Namespace) -> int:
             selected_config = _selected_config(config, result.final_selected_params)
             final_market = _slice_market_data(
                 market_data,
-                final_fold.split.test_start,
+                final_fold.split.train_start,
                 final_fold.split.test_end,
             )
             return result, final_fold, selected_config, final_market
@@ -340,12 +341,24 @@ def _walk_forward(args: argparse.Namespace) -> int:
             code="walk_forward_error",
             message="Walk-forward 研究执行失败",
         )
-        baselines = _call_with_cli_error(
-            lambda: run_baselines(
+
+        def run_final_baselines() -> dict[str, object]:
+            warmup_baselines = run_baselines(
                 final_market,
                 selected_config,
-                primary_result=result.final_test_result,
-            ),
+                primary_result=result.final_warmup_result,
+            )
+            return {
+                name: slice_backtest_result(
+                    baseline,
+                    final_fold.split.test_start,
+                    final_fold.split.test_end,
+                )
+                for name, baseline in warmup_baselines.items()
+            }
+
+        baselines = _call_with_cli_error(
+            run_final_baselines,
             errors=(OSError, ValueError, RuntimeError),
             code="baseline_error",
             message="基准研究执行失败",
@@ -474,7 +487,11 @@ def _selected_config(
 
 
 def _download_symbols(config: AppConfig) -> tuple[str, ...]:
-    configured = [*config.universe.core, *config.universe.conditional]
+    configured = [
+        *config.universe.reference_candidates,
+        *config.universe.core,
+        *config.universe.conditional,
+    ]
     if config.universe.experimental_enabled:
         configured.extend(config.universe.experimental)
     return tuple(dict.fromkeys(configured))

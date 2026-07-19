@@ -1,4 +1,5 @@
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,7 @@ from crypto_mr.baselines import (
     run_random_baseline,
     run_weight_plan,
 )
+from crypto_mr.data import load_market_directory, write_market_directory
 from crypto_mr.metrics import compute_metrics
 from crypto_mr.types import BacktestResult, MarketData
 from crypto_mr.walk_forward import make_walk_forward_splits, parameter_grid, run_walk_forward
@@ -229,6 +231,11 @@ def test_walk_forward_splits_reject_duplicate_and_non_monotonic_indexes() -> Non
             ),
             "same index",
         ),
+        (
+            "funding_rate",
+            lambda index: index + pd.DateOffset(minutes=30),
+            "subset",
+        ),
     ],
 )
 def test_run_walk_forward_rejects_invalid_market_frame_indexes_before_backtest(
@@ -252,6 +259,84 @@ def test_run_walk_forward_rejects_invalid_market_frame_indexes_before_backtest(
     with pytest.raises(ValueError, match=message):
         run_walk_forward(bad_data, app_config, backtest_runner=runner)
     assert called is False
+
+
+def test_run_walk_forward_rejects_mismatched_funding_columns_before_backtest(
+    app_config,
+) -> None:
+    index = pd.date_range("2026-01-01", periods=10, freq="h", tz="UTC")
+    data = _market_data(index, ("BTCUSDT", "ETHUSDT"))
+    funding = data.funding_rate.rename(columns={"ETHUSDT": "SOLUSDT"})
+    bad_data = replace(data, funding_rate=funding)
+    called = False
+
+    def runner(*_: object, **__: object) -> BacktestResult:
+        nonlocal called
+        called = True
+        raise AssertionError("backtest must not be called")
+
+    with pytest.raises(ValueError, match="same columns"):
+        run_walk_forward(bad_data, app_config, backtest_runner=runner)
+    assert called is False
+
+
+def test_loaded_sparse_funding_runs_through_walk_forward(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    app_config,
+) -> None:
+    root = tmp_path / "market"
+    index = pd.date_range(
+        "2024-01-01T00:00:00Z",
+        "2025-06-30T23:00:00Z",
+        freq="h",
+        name="timestamp",
+    )
+    step = np.arange(len(index), dtype=float)
+    close = 100.0 * np.exp(0.00001 * step)
+    klines = pd.DataFrame(
+        {
+            "open": close,
+            "high": close * 1.001,
+            "low": close * 0.999,
+            "close": close,
+            "quote_volume": 100_000_000.0,
+        },
+        index=index,
+    )
+    funding_index = index[::8]
+    write_market_directory(
+        root,
+        "BTCUSDT",
+        klines,
+        pd.DataFrame({"funding_rate": 0.0001}, index=funding_index),
+        downloaded_at="2025-07-01T00:00:00Z",
+    )
+    loaded = load_market_directory(root)
+    seen_indexes: list[tuple[pd.DatetimeIndex, pd.DatetimeIndex]] = []
+
+    def runner(sliced: MarketData, cfg, **_: object) -> BacktestResult:
+        del cfg
+        seen_indexes.append((sliced.funding_rate.index, sliced.close.index))
+        assert sliced.funding_rate.index.isin(sliced.close.index).all()
+        return _stub_result(sliced.close.index, {})
+
+    monkeypatch.setattr(
+        walk_forward,
+        "parameter_grid",
+        lambda: ({"residual_hours": 24, "scale_hours": 72, "entry_z": 1.5},),
+    )
+    monkeypatch.setattr(walk_forward, "compute_metrics", lambda result: {"sharpe": 1.0})
+
+    result = run_walk_forward(loaded, app_config, backtest_runner=runner)
+
+    assert len(loaded.funding_rate.index) < len(loaded.close.index)
+    assert seen_indexes
+    assert all(
+        len(sparse_funding_index) < len(close_index)
+        for sparse_funding_index, close_index in seen_indexes
+    )
+    assert result.final_test_result.equity.index[0] == result.folds[-1].split.test_start
 
 
 def test_run_walk_forward_uses_validation_stability_and_calls_final_test_once(
@@ -327,6 +412,10 @@ def test_run_walk_forward_uses_validation_stability_and_calls_final_test_once(
     assert final_calls[0]["end"] <= fold.split.test_end
     assert result.final_test_metrics == {"sharpe": 2.0}
     assert result.to_dict()["final_selected_params"] == center
+    assert fold.warmup_result.equity.index[0] == fold.split.train_start
+    assert fold.warmup_result.equity.index[-1] == fold.split.test_end
+    assert result.final_warmup_result is fold.warmup_result
+    assert "warmup_result" not in result.to_dict()["folds"][0]
 
 
 def test_run_walk_forward_updates_only_global_signal_config(
@@ -406,6 +495,17 @@ def test_walk_forward_disqualifies_train_and_validation_bankruptcies(
     assert candidates[24].selection_score < candidates[36].selection_score
     assert candidates[36].disqualified is False
     assert candidates[36].validation_sharpe < 0.0
+
+
+def test_stable_candidate_selection_rejects_all_unstable_eligible_candidates() -> None:
+    grid = (
+        {"residual_hours": 12, "scale_hours": 72, "entry_z": 1.5},
+        {"residual_hours": 24, "scale_hours": 72, "entry_z": 1.5},
+    )
+    scores = {walk_forward._parameter_key(params): float("nan") for params in grid}
+
+    with pytest.raises(RuntimeError, match="none.*stable"):
+        walk_forward._select_stable_candidate(grid, scores, set())
 
 
 def test_random_baseline_fixed_permutation_preserves_turnover_counterexample(
@@ -620,11 +720,11 @@ def test_five_baselines_are_independent_cost_aware_and_deterministic(
     monkeypatch: pytest.MonkeyPatch,
     app_config,
 ) -> None:
-    index = pd.date_range("2026-01-01", periods=6, freq="h", tz="UTC")
+    index = pd.date_range("2026-01-01", periods=4_400, freq="h", tz="UTC")
     baseline_symbols = SYMBOLS[:4]
     data = _market_data(index, baseline_symbols)
     primary = _stub_result(index, {})
-    ablation_calls: list[tuple[object, BacktestOptions]] = []
+    ablation_calls: list[tuple[object, BacktestOptions, pd.DatetimeIndex]] = []
     plan_calls: list[str] = []
 
     def fake_weight_plan(
@@ -677,7 +777,7 @@ def test_five_baselines_are_independent_cost_aware_and_deterministic(
         assert not kwargs
         assert cfg.model.mode == "off"
         assert options.model_filter_enabled is False
-        ablation_calls.append((cfg, options))
+        ablation_calls.append((cfg, options, sliced.close.index))
         return _stub_result(
             sliced.close.index,
             {
@@ -706,6 +806,8 @@ def test_five_baselines_are_independent_cost_aware_and_deterministic(
         StrategyVariant.MEAN_REVERSION_WITHOUT_TREND_FILTER,
         StrategyVariant.TREND_FILTER_WITHOUT_MEAN_REVERSION,
     ]
+    assert all(call[2][0] == index[0] for call in ablation_calls)
+    assert all(len(call[2]) >= app_config.universe.listing_days * 24 for call in ablation_calls)
     assert all(
         first[variant.value].metadata["strategy_variant"] == variant.value
         for variant in (

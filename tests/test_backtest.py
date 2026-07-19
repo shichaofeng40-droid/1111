@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -451,6 +452,7 @@ def test_funding_is_booked_exactly_at_non_missing_settlement_timestamp(
         index,
         btc_funding=[np.nan, 0.001, np.nan],
     )
+    data = replace(data, funding_rate=data.funding_rate.dropna(how="all"))
     target = pd.Series(0.0, index=SYMBOLS)
     target["BTCUSDT"] = 0.10
     force_targets(monkeypatch, [target, target, target])
@@ -467,6 +469,63 @@ def test_funding_is_booked_exactly_at_non_missing_settlement_timestamp(
     assert result.equity.loc[index[1]] == pytest.approx(
         10_000.0 - float(trade["fee"]) - float(trade["slippage"]) + expected_cashflow
     )
+
+
+def test_stale_direct_funding_closes_targets_and_cannot_increase_positions(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-05", periods=16, freq="h", tz="UTC")
+    alternating_returns = np.resize(np.array([0.01, -0.006, 0.004]), len(index) - 1)
+    close = pd.DataFrame(
+        {
+            symbol: (100.0 + rank * 10.0)
+            * np.exp(np.r_[0.0, alternating_returns * (1.0 + rank / 20.0)].cumsum())
+            for rank, symbol in enumerate(SYMBOLS)
+        },
+        index=index,
+    )
+    open_ = close.shift(1).fillna(close.iloc[0])
+    data = MarketData(
+        open=open_,
+        high=pd.DataFrame(np.maximum(open_, close) * 1.001, index=index, columns=SYMBOLS),
+        low=pd.DataFrame(np.minimum(open_, close) * 0.999, index=index, columns=SYMBOLS),
+        close=close,
+        quote_volume=pd.DataFrame(100_000_000.0, index=index, columns=SYMBOLS),
+        funding_rate=pd.DataFrame(0.0001, index=index[:1], columns=SYMBOLS),
+    )
+    cfg = app_config.model_copy(
+        update={"signal": app_config.signal.model_copy(update={"scale_hours": 2})}
+    )
+    snapshot = UniverseSnapshot(
+        timestamp=index[0].to_pydatetime(),
+        reference=SYMBOLS,
+        active=SYMBOLS[:7],
+        allow_new_entries=True,
+    )
+    z = pd.DataFrame(0.0, index=index, columns=SYMBOLS)
+    z.loc[:, list(SYMBOLS[:3])] = -3.0
+    z.loc[:, list(SYMBOLS[3:6])] = 3.0
+    monkeypatch.setattr(backtest, "residual_zscore", lambda *args, **kwargs: z)
+    monkeypatch.setattr(
+        backtest,
+        "trend_scale",
+        lambda close, cfg: pd.DataFrame(
+            {f"{symbol}_{side}": 1.0 for symbol in close.columns for side in ("long", "short")},
+            index=close.index,
+        ),
+    )
+    monkeypatch.setattr(
+        backtest,
+        "market_stress",
+        lambda close, cfg: pd.Series(1.0, index=close.index),
+    )
+
+    result = backtest.run_backtest(data, cfg, universe_snapshot=snapshot)
+
+    assert result.target_weights.loc[index[12]].abs().sum() > 0.0
+    assert result.target_weights.loc[index[13]].abs().sum() == 0.0
+    assert result.quantities.loc[index[14]].abs().sum() == 0.0
 
 
 def test_invalid_current_bar_never_generates_a_new_target(
@@ -599,6 +658,57 @@ def test_mean_reversion_ablation_uses_residual_with_unity_trend_and_model_off(
     assert not result.trades.empty
     assert result.trades["fee"].sum() > 0.0
     assert result.trades["slippage"].sum() > 0.0
+
+
+def test_mean_reversion_ablation_bypasses_non_unity_trend_and_market_stress(
+    monkeypatch: pytest.MonkeyPatch,
+    app_config: AppConfig,
+) -> None:
+    index = pd.date_range("2026-01-01", periods=900, freq="h", tz="UTC")
+    step = np.arange(len(index), dtype=float)
+    common = np.exp(step * 0.0002)
+    close = pd.DataFrame(
+        {symbol: (100.0 + rank * 10.0) * common for rank, symbol in enumerate(SYMBOLS)},
+        index=index,
+    )
+    aligned_extreme_trend = np.exp(step * 0.001)
+    close[["BTCUSDT", "ETHUSDT"]] = close[["BTCUSDT", "ETHUSDT"]].mul(
+        aligned_extreme_trend,
+        axis=0,
+    )
+    real_trend = backtest.trend_scale(close, app_config.signal)
+    real_stress = backtest.market_stress(close, app_config.signal)
+    assert real_trend.iloc[-1].ne(1.0).any()
+    assert real_stress.iloc[-1] == 0.5
+
+    monkeypatch.setattr(
+        backtest,
+        "trend_scale",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("trend scaling must be bypassed")
+        ),
+    )
+    monkeypatch.setattr(
+        backtest,
+        "market_stress",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("market stress must be bypassed")
+        ),
+    )
+
+    precomputed = backtest._precompute_signals(
+        close,
+        pd.DataFrame(0.0001, index=index, columns=SYMBOLS),
+        app_config,
+        BacktestOptions(
+            variant=StrategyVariant.MEAN_REVERSION_WITHOUT_TREND_FILTER,
+            model_filter_enabled=False,
+        ),
+    )
+
+    assert precomputed.long_scale.eq(1.0).all().all()
+    assert precomputed.short_scale.eq(1.0).all().all()
+    assert precomputed.stress.eq(1.0).all()
 
 
 def test_trend_only_ablation_skips_residual_and_reuses_universe_risk_path(

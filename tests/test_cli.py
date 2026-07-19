@@ -15,7 +15,7 @@ from crypto_mr.backtest import run_backtest
 from crypto_mr.baselines import BASELINES
 from crypto_mr.config import load_config
 from crypto_mr.data import load_market_directory, write_market_directory
-from crypto_mr.metrics import compute_metrics
+from crypto_mr.metrics import compute_metrics, slice_backtest_result
 from crypto_mr.model_audit import model_actions
 from crypto_mr.types import BacktestResult, MarketData
 from crypto_mr.walk_forward import (
@@ -31,15 +31,29 @@ CONFIG_PATH = ROOT / "configs" / "research.yaml"
 DOWNLOAD_SYMBOLS = (
     "BTCUSDT",
     "ETHUSDT",
+    "BNBUSDT",
+    "SOLUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "ADAUSDT",
+    "TRXUSDT",
+    "LINKUSDT",
+    "LTCUSDT",
+    "BCHUSDT",
+    "AVAXUSDT",
+    "DOTUSDT",
+    "ETCUSDT",
+    "NEARUSDT",
+    "SUIUSDT",
+)
+MARKET_SYMBOLS = (
+    "BTCUSDT",
+    "ETHUSDT",
     "XRPUSDT",
     "DOGEUSDT",
     "LINKUSDT",
     "SUIUSDT",
-    "LTCUSDT",
-    "SOLUSDT",
-    "BNBUSDT",
 )
-MARKET_SYMBOLS = DOWNLOAD_SYMBOLS[:6]
 BACKTEST_CSV_FILES = (
     "equity.csv",
     "cash.csv",
@@ -865,6 +879,102 @@ def test_download_uses_only_public_client_and_builds_verified_market_directory(
     assert tuple(loaded.close.columns) == tuple(sorted(DOWNLOAD_SYMBOLS))
 
 
+def test_download_symbol_union_includes_revised_reference_seed_and_experimental(
+    tmp_path: Path,
+) -> None:
+    import crypto_mr.cli as cli
+
+    path = tmp_path / "research.yaml"
+    raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    revised = [
+        "ETHUSDT",
+        "BTCUSDT",
+        "SOLUSDT",
+        "BNBUSDT",
+        "XRPUSDT",
+        "DOGEUSDT",
+        "LINKUSDT",
+        "SUIUSDT",
+        "LTCUSDT",
+        "ATOMUSDT",
+    ]
+    raw["universe"]["reference_candidates"] = revised
+    raw["universe"]["experimental_enabled"] = True
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    config = load_config(path)
+
+    symbols = cli._download_symbols(config)
+
+    assert symbols == (*revised, "1000PEPEUSDT")
+
+
+def test_download_rejects_missing_funding_settlement_without_publishing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import crypto_mr.cli as cli
+
+    class MissingFundingClient:
+        def fetch_klines(
+            self,
+            symbol: str,
+            start_ms: int,
+            end_ms: int,
+            interval: str = "1h",
+        ) -> pd.DataFrame:
+            del symbol, interval
+            index = pd.date_range(
+                pd.Timestamp(start_ms, unit="ms", tz="UTC"),
+                pd.Timestamp(end_ms, unit="ms", tz="UTC"),
+                freq="h",
+                inclusive="left",
+                name="timestamp",
+            )
+            return pd.DataFrame(
+                {
+                    "open": 100.0,
+                    "high": 101.0,
+                    "low": 99.0,
+                    "close": 100.0,
+                    "quote_volume": 100_000_000.0,
+                },
+                index=index,
+            )
+
+        def fetch_funding(
+            self,
+            symbol: str,
+            start_ms: int,
+            end_ms: int,
+        ) -> pd.DataFrame:
+            del symbol, end_ms
+            start = pd.Timestamp(start_ms, unit="ms", tz="UTC")
+            return pd.DataFrame(
+                {"funding_rate": [0.0001, 0.0001]},
+                index=pd.date_range(start, periods=2, freq="16h", name="timestamp"),
+            )
+
+    monkeypatch.setattr("crypto_mr.data.BinancePublicClient", MissingFundingClient)
+    output = tmp_path / "download"
+
+    exit_code = cli.main(
+        [
+            "download",
+            "--config",
+            str(CONFIG_PATH),
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-01-02",
+            "--output",
+            str(output),
+        ]
+    )
+
+    assert exit_code != 0
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("missing_hour", ["leading", "trailing", "interior"])
 def test_download_rejects_incomplete_hourly_coverage_without_publishing(
     tmp_path: Path,
@@ -1021,16 +1131,21 @@ def test_walk_forward_writes_final_period_baselines_and_json_safe_research_outpu
 ) -> None:
     import crypto_mr.cli as cli
 
-    metrics = compute_metrics(cli_backtest_result)
     index = cli_market_data.close.index
     split = WalkForwardSplit(
         train_start=index[0],
-        train_end=index[20],
-        validation_start=index[21],
-        validation_end=index[40],
-        test_start=index[0],
+        train_end=index[10],
+        validation_start=index[11],
+        validation_end=index[23],
+        test_start=index[24],
         test_end=index[-1],
     )
+    report_result = slice_backtest_result(
+        cli_backtest_result,
+        split.test_start,
+        split.test_end,
+    )
+    metrics = compute_metrics(report_result)
     candidate = CandidateEvaluation(
         params={"residual_hours": 24, "scale_hours": 72, "entry_z": 1.5},
         validation_metrics=metrics,
@@ -1050,7 +1165,8 @@ def test_walk_forward_writes_final_period_baselines_and_json_safe_research_outpu
                 candidates=(candidate,),
                 selected_params=dict(candidate.params),
                 test_metrics=metrics,
-                test_result=cli_backtest_result,
+                test_result=report_result,
+                warmup_result=cli_backtest_result,
             ),
         ),
         final_selected_params=dict(candidate.params),
@@ -1105,7 +1221,7 @@ def test_walk_forward_writes_final_period_baselines_and_json_safe_research_outpu
     assert calls["walk_mode"] == "off"
     assert calls["market_data"].close.equals(cli_market_data.close)
     assert calls["baseline_mode"] == "off"
-    assert calls["baseline_start"] == split.test_start
+    assert calls["baseline_start"] == split.train_start
     assert calls["baseline_end"] == split.test_end
     assert calls["primary"] is cli_backtest_result
     assert calls["initial_equity"] == 10_000.0
@@ -1136,6 +1252,11 @@ def test_walk_forward_writes_final_period_baselines_and_json_safe_research_outpu
         "start": split.test_start.isoformat(),
         "end": split.test_end.isoformat(),
     }
+    final_equity = pd.read_csv(output / "final_test" / "equity.csv")
+    assert pd.Timestamp(final_equity.iloc[0]["timestamp"]) == split.test_start
+    for name in BASELINES:
+        baseline_equity = pd.read_csv(output / "baselines" / name / "equity.csv")
+        assert pd.Timestamp(baseline_equity.iloc[0]["timestamp"]) == split.test_start
 
 
 def test_walk_forward_omitted_mode_respects_cloud_config(
@@ -1222,6 +1343,7 @@ def test_baseline_expected_runtime_failure_is_sanitized(
         folds=(
             SimpleNamespace(
                 split=SimpleNamespace(
+                    train_start=index[0],
                     test_start=index[0],
                     test_end=index[-1],
                 )
@@ -1229,6 +1351,7 @@ def test_baseline_expected_runtime_failure_is_sanitized(
         ),
         final_selected_params={},
         final_test_result=cli_backtest_result,
+        final_warmup_result=cli_backtest_result,
     )
 
     def fake_walk_forward(*args: object, **kwargs: object) -> object:

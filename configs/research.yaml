@@ -12,6 +12,23 @@ universe:
     - BNBUSDT
   experimental:
     - 1000PEPEUSDT
+  reference_candidates:
+    - BTCUSDT
+    - ETHUSDT
+    - BNBUSDT
+    - SOLUSDT
+    - XRPUSDT
+    - DOGEUSDT
+    - ADAUSDT
+    - TRXUSDT
+    - LINKUSDT
+    - LTCUSDT
+    - BCHUSDT
+    - AVAXUSDT
+    - DOTUSDT
+    - ETCUSDT
+    - NEARUSDT
+    - SUIUSDT
   experimental_enabled: false
   max_active: 7
   min_active: 6

@@ -27,6 +27,15 @@ walk-forward
 
 候选池不是固定交易池。系统每周一 `00:00 UTC` 使用该时点之前已经完成的 K 线重建交易池，最多选 7 个标的。
 
+`universe.reference_candidates` 是独立的数据下载与参考池种子，不是可交易币池，也不是逐币信号参数。默认下载以下 16 个成熟、分散的 USDT 永续标的：
+
+```text
+BTCUSDT ETHUSDT BNBUSDT SOLUSDT XRPUSDT DOGEUSDT ADAUSDT TRXUSDT
+LINKUSDT LTCUSDT BCHUSDT AVAXUSDT DOTUSDT ETCUSDT NEARUSDT SUIUSDT
+```
+
+每周参考池的流动性排序和最多 15 个标的选择只在这个已经下载的种子内进行。用户可以调整种子，但它必须使用大写 USDT 永续符号、保持唯一、包含全部核心与条件候选，且数量不少于 `reference_minimum`。调整种子不会启用逐币参数或扩大交易候选边界。
+
 核心候选：
 
 ```text
@@ -87,7 +96,9 @@ crypto-mr download \
   --output data/raw
 ```
 
-下载命令只使用 Binance 公共 `klines` 和 `fundingRate` 接口，不读取 Binance API key。每个标的写入原子 Parquet 文件，根目录的 `manifest.json` 记录文件哈希、时间范围、行数和统一的 UTC 下载时间。每个标的必须从 `start` 到 `end - 1h` 形成无缺失、无重复的连续小时 K 线；后续研究命令会重新核对 manifest、SHA-256 和时间索引。
+下载命令只使用 Binance 公共 `klines` 和 `fundingRate` 接口，不读取 Binance API key。下载范围是 `reference_candidates`、核心候选、条件候选以及显式开启的实验候选的去重并集。每个标的写入原子 Parquet 文件，根目录的 `manifest.json` 记录文件哈希、时间范围、行数和统一的 UTC 下载时间。每个标的必须从 `start` 到 `end - 1h` 形成无缺失、无重复的连续小时 K 线；后续研究命令会重新核对 manifest、SHA-256 和时间索引。
+
+资金费率保留交易所原始的稀疏结算时间戳，不伪造成每小时结算。每条观测必须是有限值并落在对应小时 K 线索引上；首尾边界和任意相邻观测之间都不得超过固定的 12 小时。缺少官方结算的数据集会在发布前被拒绝。信号侧最多向前使用 12 小时的最近已公布费率，超时后停止新开或增加仓位并产生平仓目标；PnL 只在真实观测时间戳记账。
 
 输出目录必须不存在或为空。任一标的下载失败、返回空 K 线、时间越界或面板不对齐时，命令返回非零状态，不会留下看似完整的数据目录。
 
@@ -169,10 +180,10 @@ crypto-mr walk-forward \
 - 3 个完整月验证选参。
 - 3 个完整月未触碰测试。
 - 全局 27 组简单参数网格，不做逐币参数。
-- 稳定性检查和破产候选淘汰。
+- 稳定性硬门槛和破产候选淘汰；存在合格但没有稳定候选时明确失败，不回退到不稳定参数。
 - 最终测试期只执行一次。
 
-五个基准都使用最终样本外测试期：
+五个基准与最终主策略使用相同的 `train_start..test_end` 可见历史执行，确保上市、币池和信号都有相同预热；随后主策略和所有基准统一切片到 `test_start..test_end` 才计算指标和写入产物：
 
 ```text
 equal_weight_buy_hold
@@ -183,6 +194,7 @@ trend_filter_without_mean_reversion
 ```
 
 随机多空基准使用固定种子，并根据实际成交结果校准到主策略换手率。无法在误差边界内匹配时会明确失败。
+`mean_reversion_without_trend_filter` 同时移除逐币趋势缩放和 BTC/ETH 全市场趋势压力，主策略逻辑保持不变。
 
 ## 回测输出
 
