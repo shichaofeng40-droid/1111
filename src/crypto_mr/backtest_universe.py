@@ -138,7 +138,8 @@ def rebuild_universe(
 ) -> UniverseSnapshot:
     try:
         stats = liquidity_stats(visible_close, visible_volume, as_of=timestamp)
-        reference = reference_selector(stats, cfg.universe)
+        reference_stats = stats.reindex(cfg.universe.reference_candidates)
+        reference = reference_selector(reference_stats, cfg.universe)
         configured = (*cfg.universe.core, *cfg.universe.conditional, *cfg.universe.experimental)
         candidates = tuple(symbol for symbol in configured if symbol in symbols)
         valid_close = visible_close.where(np.isfinite(visible_close) & (visible_close > 0.0))
