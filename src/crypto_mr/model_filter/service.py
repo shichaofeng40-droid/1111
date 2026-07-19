@@ -7,6 +7,7 @@ from crypto_mr.config import ModelConfig
 from crypto_mr.model_filter.active_actions import ActiveActionBook
 from crypto_mr.model_filter.audit import ProviderAttempt
 from crypto_mr.model_filter.cache import (
+    MODEL_CACHE_VERSION,
     append_cached_evaluation,
     read_cached_evaluation,
 )
@@ -26,7 +27,7 @@ from crypto_mr.model_filter.providers import (
     ModelProvider,
     public_events,
 )
-from crypto_mr.model_filter.schema import RiskAction
+from crypto_mr.model_filter.schema import RISK_ACTION_SCHEMA_VERSION, RiskAction
 
 
 DEFAULT_CACHE_PATH = Path("data/model_cache.jsonl")
@@ -43,6 +44,7 @@ class ModelRiskService:
         self.config = config
         self.providers = providers
         self.cache_path = cache_path
+        self._cache_namespace = model_cache_namespace(config, providers)
         self._batch_results: dict[str, CachedEvaluation] = {}
         self._active = ActiveActionBook()
         self._attempts: tuple[ProviderAttempt, ...] = ()
@@ -183,7 +185,12 @@ class ModelRiskService:
             return memory_entry
         self._batch_results.pop(input_hash, None)
 
-        disk_entry = read_cached_evaluation(self.cache_path, input_hash, as_of)
+        disk_entry = read_cached_evaluation(
+            self.cache_path,
+            self._cache_namespace,
+            input_hash,
+            as_of,
+        )
         if self._cache_usable(
             disk_entry,
             candidates,
@@ -216,7 +223,12 @@ class ModelRiskService:
                 provenance=evaluation.provenance,
             )
             self._batch_results[input_hash] = cached
-            append_cached_evaluation(self.cache_path, input_hash, cached)
+            append_cached_evaluation(
+                self.cache_path,
+                self._cache_namespace,
+                input_hash,
+                cached,
+            )
         return evaluation
 
     @classmethod
@@ -308,6 +320,44 @@ class ModelRiskService:
 def event_batch_hash(events: list[dict[str, object]]) -> str:
     canonical = json.dumps(
         public_events(events),
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def model_cache_namespace(
+    config: ModelConfig,
+    providers: list[ModelProvider],
+) -> str:
+    payload = {
+        "cache_version": MODEL_CACHE_VERSION,
+        "schema_version": RISK_ACTION_SCHEMA_VERSION,
+        "mode": config.mode,
+        "providers": [
+            {
+                "provider_name": provider_metadata(
+                    provider,
+                    "provider_name",
+                    "unknown-provider",
+                ),
+                "model_name": provider_metadata(
+                    provider,
+                    "model_name",
+                    "unknown-model",
+                ),
+                "prompt_version": provider_metadata(
+                    provider,
+                    "prompt_version",
+                    "unknown-prompt-version",
+                ),
+            }
+            for provider in providers
+        ],
+    }
+    canonical = json.dumps(
+        payload,
         ensure_ascii=True,
         sort_keys=True,
         separators=(",", ":"),

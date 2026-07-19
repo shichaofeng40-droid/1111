@@ -5,6 +5,16 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 
 
 PROVIDER_REASON_PREFIX = "provider_reason_sha256:"
+RISK_ACTION_SCHEMA_VERSION = "risk-action-v2"
+EventType = Literal[
+    "exchange",
+    "regulatory",
+    "security",
+    "unlock",
+    "project",
+    "market",
+    "other",
+]
 
 
 class RiskAction(BaseModel):
@@ -12,7 +22,7 @@ class RiskAction(BaseModel):
 
     symbol: str = Field(pattern=r"^[A-Z0-9]+USDT$")
     action: Literal["neutral", "reduce_long", "reduce_short", "block_new"]
-    event_type: str
+    event_type: EventType
     severity: Literal["low", "medium", "high", "critical"]
     confidence: float = Field(strict=True, ge=0.0, le=1.0)
     valid_until: AwareDatetime

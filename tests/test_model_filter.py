@@ -108,7 +108,7 @@ def test_model_service_exposes_deterministic_audit_metadata() -> None:
     assert service.audit_metadata() == {
         "provider": "local",
         "model": "local-test-model",
-        "prompt_version": "risk-actions-v1",
+        "prompt_version": "risk-actions-v2",
     }
 
 
@@ -117,6 +117,7 @@ def test_model_service_exposes_deterministic_audit_metadata() -> None:
     [
         {"action": "increase_long"},
         {"symbol": "btc-usdt"},
+        {"event_type": "PROVIDER_EVENT_TYPE_SENTINEL"},
         {"confidence": 1.1},
         {"unexpected": "field"},
     ],
@@ -471,7 +472,14 @@ def test_action_provenance_survives_memory_and_disk_cache(
     memory = service.action_provenance()
     disk_service = ModelRiskService(
         ModelConfig(),
-        [FakeProvider(error=AssertionError("disk cache was not used"))],
+        [
+            FakeProvider(
+                error=AssertionError("disk cache was not used"),
+                provider_name="provider-a",
+                model_name="model-a",
+                prompt_version="prompt-a",
+            )
+        ],
         cache_path=cache_path,
     )
     disk_service.evaluate_for_audit(events, candidates, AS_OF)
@@ -1224,11 +1232,17 @@ def test_same_event_batch_reuses_valid_sha256_jsonl_cache(
     assert len(cached_text.splitlines()) == 1
     assert len(cached_record["input_hash"]) == 64
     assert set(cached_record) == {
+        "cache_version",
+        "schema_version",
+        "namespace",
         "input_hash",
         "expires_at",
         "actions",
         "provenance",
     }
+    assert cached_record["cache_version"] == "model-risk-cache-v2"
+    assert cached_record["schema_version"] == "risk-action-v2"
+    assert len(cached_record["namespace"]) == 64
     assert cached_record["provenance"] == {
         "model": "fixture-model",
         "prompt_version": "fixture-prompt-v1",
@@ -1242,6 +1256,71 @@ def test_same_event_batch_reuses_valid_sha256_jsonl_cache(
         for attempt in second_service.attempt_trace()
     ] == [("fixture-provider", "fixture-model", "cache", "disk_cache_hit")]
     assert second_service.attempt_trace()[0].prompt_version == "fixture-prompt-v1"
+
+
+def test_cache_namespace_separates_cloud_and_local_modes(tmp_path: Path) -> None:
+    cache_path = tmp_path / "model_cache.jsonl"
+    events = [{"headline": "mode-specific event"}]
+    cloud_provider = FakeProvider([action_payload(action="reduce_long")])
+    local_provider = FakeProvider([action_payload(action="block_new")])
+
+    cloud_result = ModelRiskService(
+        ModelConfig(mode="cloud"),
+        [cloud_provider],
+        cache_path=cache_path,
+    ).evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+    local_result = ModelRiskService(
+        ModelConfig(mode="local"),
+        [local_provider],
+        cache_path=cache_path,
+    ).evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+
+    assert [action.action for action in cloud_result] == ["reduce_long"]
+    assert [action.action for action in local_result] == ["block_new"]
+    assert (cloud_provider.calls, local_provider.calls) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("identity_field", "changed_value"),
+    [
+        ("provider_name", "changed-provider"),
+        ("model_name", "changed-model"),
+        ("prompt_version", "changed-prompt-v2"),
+    ],
+)
+def test_cache_namespace_separates_ordered_provider_identity(
+    tmp_path: Path,
+    identity_field: str,
+    changed_value: str,
+) -> None:
+    cache_path = tmp_path / "model_cache.jsonl"
+    events = [{"headline": "provider-specific event"}]
+    first_provider = FakeProvider([action_payload(action="reduce_long")])
+    identity = {
+        "provider_name": "fixture-provider",
+        "model_name": "fixture-model",
+        "prompt_version": "fixture-prompt-v1",
+    }
+    identity[identity_field] = changed_value
+    changed_provider = FakeProvider(
+        [action_payload(action="block_new")],
+        **identity,
+    )
+
+    first_result = ModelRiskService(
+        ModelConfig(mode="cloud"),
+        [first_provider],
+        cache_path=cache_path,
+    ).evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+    changed_result = ModelRiskService(
+        ModelConfig(mode="cloud"),
+        [changed_provider],
+        cache_path=cache_path,
+    ).evaluate(events, {"BTCUSDT": "long"}, AS_OF)
+
+    assert [action.action for action in first_result] == ["reduce_long"]
+    assert [action.action for action in changed_result] == ["block_new"]
+    assert (first_provider.calls, changed_provider.calls) == (1, 1)
 
 
 def test_memory_cache_hit_has_an_accurate_attempt_trace() -> None:
@@ -1261,11 +1340,15 @@ def test_memory_cache_hit_has_an_accurate_attempt_trace() -> None:
     assert provider.calls == 1
 
 
-def test_legacy_disk_cache_remains_readable_with_unknown_provenance(
+def test_unsafe_legacy_cache_is_atomically_removed_before_provider_fallback(
     tmp_path: Path,
 ) -> None:
     events = [{"headline": "legacy cache event"}]
     payload = action_payload()
+    reason_sentinel = "LEGACY_RAW_REASON_MUST_BE_REMOVED"
+    event_type_sentinel = "LEGACY_EVENT_TYPE_MUST_BE_REMOVED"
+    payload["reason"] = reason_sentinel
+    payload["event_type"] = event_type_sentinel
     cache_path = tmp_path / "model_cache.jsonl"
     cache_path.write_text(
         json.dumps(
@@ -1278,27 +1361,21 @@ def test_legacy_disk_cache_remains_readable_with_unknown_provenance(
         + "\n",
         encoding="utf-8",
     )
-    provider = FakeProvider(error=AssertionError("legacy cache was not used"))
+    provider = FakeProvider([action_payload(action="block_new")])
     service = ModelRiskService(ModelConfig(), [provider], cache_path=cache_path)
 
     result = service.evaluate(events, {"BTCUSDT": "long"}, AS_OF)
 
-    assert result == [RiskAction.model_validate(payload)]
-    assert provider.calls == 0
-    attempt = service.attempt_trace()[0]
-    assert (
-        attempt.provider,
-        attempt.model,
-        attempt.prompt_version,
-        attempt.status,
-        attempt.reason,
-    ) == (
-        "unknown-provider",
-        "unknown-model",
-        "unknown-prompt-version",
-        "cache",
-        "disk_cache_hit",
-    )
+    assert [action.action for action in result] == ["block_new"]
+    assert provider.calls == 1
+    cache_text = cache_path.read_text(encoding="utf-8")
+    assert reason_sentinel not in cache_text
+    assert event_type_sentinel not in cache_text
+    records = [json.loads(line) for line in cache_text.splitlines()]
+    assert records
+    assert all(record["cache_version"] == "model-risk-cache-v2" for record in records)
+    assert all(record["schema_version"] == "risk-action-v2" for record in records)
+    assert not list(tmp_path.glob(".model_cache.jsonl.*.tmp"))
 
 
 @pytest.mark.parametrize(

@@ -128,7 +128,9 @@ DASHSCOPE_API_KEY
 OPENAI_API_KEY
 ```
 
-配置选择 `openai` 时，GPT 只作为研究对照。密钥不写入 YAML、结果目录、模型审计或模型缓存。provider 返回的自由文本理由不会发布，只在 `model_actions.csv` 和缓存中保留带固定前缀的 SHA-256 指纹。缓存位于输出目录同级的 `.crypto-mr-cache/model_cache.jsonl`，可供多个研究运行复用，但不属于任何已发布结果目录。没有新事件时，系统不会为了“保持智能”而反复调用 API；仍在 `valid_until` 内的安全动作会从本地状态继续生效。
+配置选择 `openai` 时，GPT 只作为研究对照。密钥不写入 YAML、结果目录、模型审计或模型缓存。provider 返回的自由文本理由不会发布，只在 `model_actions.csv` 和缓存中保留带固定前缀的 SHA-256 指纹。`event_type` 只允许 `exchange`、`regulatory`、`security`、`unlock`、`project`、`market`、`other` 七类，未知分类会使该 provider 结果失效并安全回退。
+
+缓存位于输出目录同级的 `.crypto-mr-cache/model_cache.jsonl`，可供多个研究运行复用，但不属于任何已发布结果目录。缓存按模型模式、有序 provider 名称/模型/提示版本以及动作 schema 版本隔离；只有完全相同的设置和事件才能复用。缺少当前版本标记或包含不安全字段的旧记录会被原子移除。没有新事件时，系统不会为了“保持智能”而反复调用 API；仍在 `valid_until` 内的安全动作会从本地状态继续生效。
 
 事件文件采用严格 JSONL，每个非空行必须是一个 JSON object，`NaN`、`Infinity` 和 `-Infinity` 会被拒绝。事件发布时间还会在回测事件排程层重新验证，晚于当前时点的事件不能影响决策。
 
@@ -211,6 +213,8 @@ trend_filter_without_mean_reversion
 | `run_manifest.json` | UTC 创建时间、命令、输入 manifest 哈希、版本、commit 和终止状态 |
 
 空账本也会保留表头，便于自动化读取。所有 JSON 都禁止 `NaN` 和 `Infinity`。
+CLI 只向标准错误输出稳定错误代码和受控说明，不回显网络响应、provider
+自由文本、事件正文或密钥值；程序断言等内部错误不会被当作普通用户错误吞掉。
 
 walk-forward 额外包含：
 

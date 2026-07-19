@@ -33,6 +33,8 @@ SENSITIVE_URL_TERMS = (
 SYSTEM_PROMPT = (
     "Classify only the supplied public events as risk reductions for existing "
     "strategy candidates. Never create, increase, or reverse a position. "
+    "Use event_type only from exchange, regulatory, security, unlock, project, "
+    "market, or other. "
     "Return only the required JSON schema."
 )
 RISK_RESPONSE_SCHEMA: dict[str, object] = {
@@ -72,7 +74,7 @@ MAJOR_EVENT_KEYWORDS = (
     "黑客",
 )
 OPENAI_RESEARCH_MODEL = "gpt-5.6-luna"
-PROMPT_VERSION = "risk-actions-v1"
+PROMPT_VERSION = "risk-actions-v2"
 
 
 class ModelProvider(Protocol):

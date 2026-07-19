@@ -157,6 +157,79 @@ print(json.dumps({
     }
 
 
+def test_cli_does_not_catch_or_print_programmer_assertions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import crypto_mr.cli as cli
+
+    sentinel = "PROGRAMMER_ASSERTION_MUST_PROPAGATE"
+
+    def fail(_args: object) -> int:
+        raise AssertionError(sentinel)
+
+    monkeypatch.setattr(cli, "_backtest", fail)
+
+    with pytest.raises(AssertionError, match=sentinel):
+        cli.main(
+            [
+                "backtest",
+                "--config",
+                str(tmp_path / "config.yaml"),
+                "--data",
+                str(tmp_path / "data"),
+                "--output",
+                str(tmp_path / "output"),
+            ]
+        )
+
+    assert sentinel not in capsys.readouterr().err
+
+
+def test_cli_redacts_sensitive_public_network_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import httpx
+
+    import crypto_mr.cli as cli
+
+    sentinel = "NETWORK_API_SECRET_MUST_NOT_BE_PRINTED"
+
+    class FailingPublicClient:
+        def fetch_klines(self, *args: object, **kwargs: object) -> pd.DataFrame:
+            request = httpx.Request("GET", "https://public.invalid/klines")
+            raise httpx.ConnectError(f"connection failed: {sentinel}", request=request)
+
+        def fetch_funding(self, *args: object, **kwargs: object) -> pd.DataFrame:
+            raise AssertionError("funding must not run after a network failure")
+
+    monkeypatch.setattr("crypto_mr.data.BinancePublicClient", FailingPublicClient)
+    output = tmp_path / "download"
+
+    exit_code = cli.main(
+        [
+            "download",
+            "--config",
+            str(CONFIG_PATH),
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-01-02",
+            "--output",
+            str(output),
+        ]
+    )
+
+    stderr = capsys.readouterr().err
+    assert exit_code != 0
+    assert not output.exists()
+    assert "[external_error]" in stderr
+    assert sentinel not in stderr
+
+
 def test_backtest_command_writes_complete_auditable_outputs_without_model_calls(
     tmp_path: Path,
     cli_market_directory: Path,
@@ -424,12 +497,13 @@ def test_model_reason_and_cache_never_publish_provider_free_text_or_secrets(
     event_sentinel = "PRIVATE_EVENT_BODY_NEVER_PUBLISH"
     api_key_sentinel = "API_KEY_VALUE_NEVER_PUBLISH"
     secret_sentinel = "SECRET_VALUE_NEVER_PUBLISH"
+    event_type_sentinel = "PROVIDER_EVENT_TYPE_NEVER_PUBLISH"
     echoed_reason = "|".join((event_sentinel, api_key_sentinel, secret_sentinel))
 
-    class EchoProvider:
-        provider_name = "echo-provider"
-        model_name = "echo-model"
-        prompt_version = "echo-v1"
+    class InvalidEchoProvider:
+        provider_name = "invalid-echo-provider"
+        model_name = "invalid-echo-model"
+        prompt_version = "invalid-echo-v1"
 
         def __init__(self) -> None:
             self.calls = 0
@@ -441,7 +515,7 @@ def test_model_reason_and_cache_never_publish_provider_free_text_or_secrets(
                 {
                     "symbol": "BTCUSDT",
                     "action": "reduce_long",
-                    "event_type": "exchange",
+                    "event_type": event_type_sentinel,
                     "severity": "high",
                     "confidence": 0.9,
                     "valid_until": "2026-01-08T00:00:00Z",
@@ -455,10 +529,21 @@ def test_model_reason_and_cache_never_publish_provider_free_text_or_secrets(
                 }
             ]
 
-    provider = EchoProvider()
+    class SafeEchoProvider(InvalidEchoProvider):
+        provider_name = "safe-echo-provider"
+        model_name = "safe-echo-model"
+        prompt_version = "safe-echo-v1"
+
+        def analyze(self, events: list[dict[str, object]]) -> list[dict[str, object]]:
+            actions = super().analyze(events)
+            actions[0]["event_type"] = "exchange"
+            return actions
+
+    invalid_provider = InvalidEchoProvider()
+    safe_provider = SafeEchoProvider()
 
     def fake_create_providers(*args: object, **kwargs: object) -> list[object]:
-        return [provider]
+        return [invalid_provider, safe_provider]
 
     def fake_run_backtest(
         market_data: object,
@@ -530,21 +615,32 @@ def test_model_reason_and_cache_never_publish_provider_free_text_or_secrets(
         audit = pd.read_csv(output / "model_audit.csv")
         assert not actions.empty
         assert not audit.empty
+        assert set(actions["event_type"]) == {"exchange"}
         action_reasons.append(str(actions.iloc[0]["reason"]))
         published = b"\n".join(
             path.read_bytes() for path in sorted(output.rglob("*")) if path.is_file()
         )
-        for sentinel in (event_sentinel, api_key_sentinel, secret_sentinel):
+        for sentinel in (
+            event_sentinel,
+            api_key_sentinel,
+            secret_sentinel,
+            event_type_sentinel,
+        ):
             assert sentinel.encode("utf-8") not in published
         assert not (output / "model_cache.jsonl").exists()
 
     cache_path = tmp_path / ".crypto-mr-cache" / "model_cache.jsonl"
     assert cache_path.is_file()
     cache_bytes = cache_path.read_bytes()
-    for sentinel in (event_sentinel, api_key_sentinel, secret_sentinel):
+    for sentinel in (
+        event_sentinel,
+        api_key_sentinel,
+        secret_sentinel,
+        event_type_sentinel,
+    ):
         assert sentinel.encode("utf-8") not in cache_bytes
     assert action_reasons == [expected_reason, expected_reason]
-    assert provider.calls == 1
+    assert (invalid_provider.calls, safe_provider.calls) == (1, 1)
 
 
 def test_download_uses_only_public_client_and_builds_verified_market_directory(

@@ -21,6 +21,18 @@ if TYPE_CHECKING:
 
 
 MODEL_MODES = ("off", "cloud", "local")
+GENERIC_ERROR_MESSAGE = "输入、配置或本地数据无效；请检查 manifest、输出目录是否非空和参数"
+
+
+class CliError(ValueError):
+    def __init__(self, code: str, safe_message: str) -> None:
+        super().__init__(safe_message)
+        self.code = code
+        self.safe_message = safe_message
+
+
+class CliExternalError(CliError):
+    pass
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -52,8 +64,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return int(args.handler(args))
-    except Exception as error:
-        print(f"错误: {error}", file=sys.stderr)
+    except CliError as error:
+        print(f"错误 [{error.code}]: {error.safe_message}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError):
+        print(f"错误 [command_failed]: {GENERIC_ERROR_MESSAGE}", file=sys.stderr)
         return 1
 
 
@@ -87,7 +102,7 @@ def _download(args: argparse.Namespace) -> int:
     start = _utc_date(args.start, "start")
     end = _utc_date(args.end, "end")
     if start >= end:
-        raise ValueError("start 必须早于 end，且 end 为排他边界")
+        raise CliError("invalid_date_range", "start 必须早于 end，且 end 为排他边界")
     config = load_config(args.config)
     symbols = _download_symbols(config)
     downloaded_at = pd.Timestamp.now(tz="UTC")
@@ -108,7 +123,7 @@ def _download(args: argparse.Namespace) -> int:
                 )
             )
             if klines.empty:
-                raise ValueError(f"{symbol} kline download is empty")
+                raise CliError("empty_klines", "kline download is empty")
             validate_hourly_frame(klines)
             _validate_hourly_coverage(klines.index, start, end, f"{symbol} klines")
             if expected_index is None:
@@ -187,9 +202,10 @@ def _walk_forward(args: argparse.Namespace) -> int:
 
     config = _resolved_config(args.config, args.model_mode)
     if config.model.mode != "off":
-        raise ValueError(
+        raise CliError(
+            "unsupported_model_mode",
             "walk-forward effective model mode 必须为 off；"
-            "当前不接受事件模型，可显式使用 --model-mode off 覆盖研究配置"
+            "当前不接受事件模型，可显式使用 --model-mode off 覆盖研究配置",
         )
     transaction = AtomicOutputDirectory(args.output)
     with transaction as temporary:
@@ -339,11 +355,11 @@ def _utc_date(value: str, field: str) -> pd.Timestamp:
     import pandas as pd
 
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) is None:
-        raise ValueError(f"{field} 必须严格使用 YYYY-MM-DD")
+        raise CliError("invalid_iso_date", f"{field} 必须严格使用 YYYY-MM-DD")
     try:
         parsed = datetime.strptime(value, "%Y-%m-%d")
     except ValueError as error:
-        raise ValueError(f"{field} 必须严格使用 YYYY-MM-DD") from error
+        raise CliError("invalid_iso_date", f"{field} 必须严格使用 YYYY-MM-DD") from error
     return pd.Timestamp(parsed, tz="UTC")
 
 
@@ -391,7 +407,15 @@ def _retry_public_fetch(operation: Callable[[], pd.DataFrame]) -> pd.DataFrame:
         except httpx.HTTPStatusError as error:
             retryable = error.response.status_code == 429 or error.response.status_code >= 500
             if attempt or not retryable:
-                raise
+                raise CliExternalError(
+                    "external_error",
+                    "公共市场数据请求失败",
+                ) from error
+        except (httpx.HTTPError, RuntimeError) as error:
+            raise CliExternalError(
+                "external_error",
+                "公共市场数据请求失败",
+            ) from error
     raise AssertionError("unreachable")
 
 
@@ -411,15 +435,24 @@ def _load_events(path: Path | None) -> list[dict[str, object]]:
                 ),
             )
         except json.JSONDecodeError as error:
-            raise ValueError(f"events JSONL 第 {line_number} 行不是有效 JSON") from error
+            raise CliError(
+                "invalid_events",
+                f"events JSONL 第 {line_number} 行不是有效 JSON",
+            ) from error
         if not isinstance(value, dict):
-            raise ValueError(f"events JSONL 第 {line_number} 行必须是 JSON object")
+            raise CliError(
+                "invalid_events",
+                f"events JSONL 第 {line_number} 行必须是 JSON object",
+            )
         events.append(value)
     return events
 
 
 def _reject_json_constant(constant: str, line_number: int) -> None:
-    raise ValueError(f"events JSONL 第 {line_number} 行包含非法 JSON 常量: {constant}")
+    raise CliError(
+        "invalid_events",
+        f"events JSONL 第 {line_number} 行包含非法 JSON 常量: {constant}",
+    )
 
 
 def _slice_market_data(
